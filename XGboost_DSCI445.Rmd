@@ -1,0 +1,296 @@
+---
+title: "DSCI_PROJ"
+output: html_document
+date: "2026-12-04"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+ip <- installed.packages(fields = "Built")
+bad <- rownames(ip)[grepl("linux", ip[, "Built"])]
+bad
+```
+
+
+```{r}
+options(
+install.packages(
+  c("tidymodels", "xgboost", "cfbfastR", "dplyr", "purrr", "tidyr",
+    "stringr", "ggplot2", "rlang"),
+  repos = "https://cloud.r-project.org",
+  type = "binary"
+))
+```
+```{r}
+install.packages("tidymodels")
+
+```
+```{r}
+install.packages("kableExtra")
+```
+
+
+```{r}
+library(kableExtra)
+library(cfbfastR)
+library(dplyr)
+library(purrr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(tidymodels)
+library(xgboost)
+```
+```{r}
+pbp_raw <- map_dfr(2023:2025, function(yr) {
+  message("Loading ", yr)
+  load_cfb_pbp(seasons = yr) %>%
+    filter(home_team_division == "fbs", away_team_division == "fbs")
+})
+
+```
+```{r}
+
+
+#Loading data and making variables for xgBoost
+#Others can use as well if you want. I've seen 5 seasons is more than enough
+#xgBoost model taking to much time to run. May need to slim down to 2 or 1 seasons for reasonability
+
+
+
+
+
+pbp <- pbp_raw %>%
+  mutate(
+    home_score_now = if_else(pos_team == home, pos_team_score, def_pos_team_score),
+    away_score_now = if_else(pos_team == home, def_pos_team_score, pos_team_score)
+  )
+
+
+
+game_winner <- pbp %>%
+  group_by(game_id) %>%
+  arrange(period, desc(TimeSecsRem), .by_group = TRUE) %>%
+  summarise(home_final = last(home_score_now),
+            away_final = last(away_score_now), .groups = "drop") %>%
+  filter(home_final != away_final) %>%
+  mutate(home_win = as.integer(home_final > away_final))
+
+pbp <- pbp %>%
+  inner_join(select(game_winner, game_id, home_win), by = "game_id") %>%
+  mutate(pos_team_win = if_else(pos_team == home, home_win, 1L - home_win))
+
+#A bunch of variables that I created from summer research
+wp1_data <- pbp %>%
+  mutate(
+    half           = if_else(period <= 2, 1L, 2L),
+    game_secs_rem  = if_else(half == 1, TimeSecsRem + 1800, TimeSecsRem),
+    game_secs_rem  = if_else(period > 4, 0, game_secs_rem),     # OT -> 0 (see note)
+    pos_score_diff = pos_team_score - def_pos_team_score,
+    pos_elo  = if_else(pos_team == home, home_team_pregame_elo, away_team_pregame_elo),
+    def_elo  = if_else(pos_team == home, away_team_pregame_elo, home_team_pregame_elo),
+    elo_diff = pos_elo - def_elo,
+    is_home  = as.integer(pos_team == home),
+    offense_tm =  pos_team_timeouts_rem_before,
+    defense_tm = def_pos_team_timeouts_rem_before,
+    recieves_2H = as.integer(pos_team_receives_2H_kickoff)
+  ) %>%
+  filter(down %in% 1:4, !is.na(pos_team_win), !is.na(yards_to_goal), !is.na(distance), distance > 0)
+
+
+#Simple features looking at score difference, down, and amount of time left in game
+wp1_feats_1 <- c("down","pos_score_diff", "game_secs_rem")
+
+
+#Incorporating majority of game-state variables in data set that don't have crossover
+wp1_feats_2 <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home", "elo_diff",
+               "offense_tm", "defense_tm","recieves_2H")
+
+#Does team strength matter?
+wp1_no_elo <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home",
+               "offense_tm", "defense_tm","recieves_2H")
+
+#Do timeouts matter?
+wp1_no_tm <-  c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home", "recieves_2H", "elo_diff")
+
+#Does home field help?
+wp1_no_home <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "elo_diff",
+               "offense_tm", "defense_tm","recieves_2H")
+
+#Does receiving after half help?
+wp1_no_rec <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home", "elo_diff",
+               "offense_tm", "defense_tm")
+```
+
+```{r}
+df <- wp1_data %>%
+  select(game_id,year, pos_team_win, all_of(wp1_feats_2)) %>%
+  mutate(pos_team_win = factor(pos_team_win, levels = c("0", "1")))
+
+#TRAIN AND TEST Seperated by seasons so doesn't leak answers to data or patterns from a season
+#random game based splits of data and 5 fold cross validation for tuning
+set.seed(123)
+train <- df %>% filter(year <= 2024)
+test  <- df %>% filter(year == 2025)
+fold <- group_vfold_cv(train, group = game_id, v = 5)
+
+
+
+#Model Spec
+#Had to look up this nthread to speed run time going to save output 
+spec <- boost_tree(trees = tune(), tree_depth = tune(), learn_rate = 0.1,
+  min_n = tune(), sample_size = 0.8) %>%
+  set_engine("xgboost", nthread = parallel::detectCores()) %>%
+  set_mode("classification")
+
+
+
+#Workflow
+
+Tuning_mult_feats <- function(feats, label){
+  rec <- recipe(reformulate(feats, response = "pos_team_win"), data = train)
+  
+  wf <- workflow() %>%
+  add_recipe(rec) %>%
+  add_model(spec)
+  
+  cv_tune <- tune_grid(wf, resamples = fold, grid = tune_table, metrics = metric_set(mn_log_loss))
+
+  
+  show_best(cv_tune, metric = "mn_log_loss", n = 1) %>%
+    mutate(model = label)
+
+  
+}
+
+
+#had to look up this crossing function
+tune_table <- crossing(
+  trees = c(100, 250, 500),
+  tree_depth = c(5, 7),
+  min_n = c(10, 30)
+)
+
+set.seed(123)
+res_simple <- Tuning_mult_feats(wp1_feats_1, label = "Simple Model")
+saveRDS(res_simple, "mac_simple.rds")
+
+set.seed(123)
+res_full <- Tuning_mult_feats(wp1_feats_2, label = "Full Model")
+saveRDS(res_full, "mac_full.rds")
+
+set.seed(123)
+res_no_elo <- Tuning_mult_feats(wp1_no_elo, label = "No ELO")
+saveRDS(res_no_elo, "mac_no_elo.rds")
+
+set.seed(123)
+res_no_tm <- Tuning_mult_feats(wp1_no_tm, label = "No TM")
+saveRDS(res_no_tm, "mac_no_tm.rds")
+
+set.seed(123)
+res_no_home <- Tuning_mult_feats(wp1_no_home, label = "No Home")
+saveRDS(res_no_home, "mac_no_home.rds")
+
+set.seed(123)
+res_no_rec <- Tuning_mult_feats(wp1_no_rec, label = "No Receive 2nd Half")
+saveRDS(res_no_rec, "mac_no_rec.rds")
+  
+  
+ #Had to look up this save thing
+
+
+```
+
+```{r}
+CV_results <- bind_rows(
+  readRDS("mac_simple.rds"),
+  readRDS("mac_full.rds"),
+  readRDS("mac_no_elo.rds"),
+  readRDS("mac_no_tm.rds"),
+  readRDS("mac_no_home.rds"),
+  readRDS("mac_no_rec.rds")
+)
+
+CV_results %>%
+  arrange(mean) %>%
+  kable()
+```
+
+
+
+```{r}
+set.seed(123)
+final_rec <- recipe(reformulate(wp1_no_rec, response = "pos_team_win"), data = train)
+best_model <- CV_results %>%
+  arrange(mean)%>%
+  slice(1)
+best_model
+
+final_spec <- boost_tree(trees = best_model$trees,
+  tree_depth = best_model$tree_depth, learn_rate = 0.1,
+  min_n = best_model$min_n, sample_size = 0.8) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+
+final_wf <- workflow() %>%
+  add_model(final_spec) %>%
+  add_recipe(final_rec) %>%
+  fit(data = train)
+
+
+preds <- augment(final_wf, new_data = test)
+
+mn_log_loss(data = preds, truth = pos_team_win, .pred_0)
+brier_class(data = preds, truth = pos_team_win, .pred_0)
+accuracy(data = preds, truth = pos_team_win, estimate = .pred_class)
+
+```
+```{r}
+#by down
+
+preds %>%
+  group_by(down) %>%
+  mn_log_loss(truth = pos_team_win, .pred_0)
+
+preds %>%
+  group_by(down) %>%
+  brier_class(truth = pos_team_win, .pred_0)
+
+
+preds %>%
+  group_by(down) %>%
+  accuracy(truth = pos_team_win, estimate = .pred_class)
+  
+```
+```{r}
+
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
