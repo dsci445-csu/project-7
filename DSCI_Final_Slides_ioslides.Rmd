@@ -96,9 +96,7 @@ sections <- list(
                          "gam_final_cv_results <- gam_interaction_results"),
   "gam-final"     = grab("gam_final_evaluation <- gam_final_preds"),
   "logistic"      = grab("{r prepare-logistic-data",
-                         "logistic_by_down <- logistic_evaluation"),
-  "nn-data"       = grab("{r nn-data"),
-  "nn-model"      = grab("{r nn-functions", "{r nn-final")
+                         "logistic_by_down <- logistic_evaluation")
 )
 code <- unlist(lapply(names(sections), function(k)
   c(paste("## ----", k, "----"), sections[[k]])))
@@ -179,14 +177,6 @@ gam_results <- tibble(log_loss = gam_final_results$Log_Loss,
 gam_by_down <- gam_final_by_down %>% rename(brier = brier_score)
 gam_preds   <- gam_final_preds
 
-# Neural network (Daniel)
-names(nn_cv)[names(nn_cv) == "cv_log_loss"]       <- "with_elo"
-names(nn_cv)[names(nn_cv) == "cv_log_loss_noelo"] <- "no_elo"
-nn_best    <- nn_cv %>% slice_min(with_elo, n = 1, with_ties = FALSE)
-nn_results <- nn_metrics(nn_test)              # one row: plays, log_loss, brier, accuracy
-nn_by_down <- bind_rows(lapply(1:4, function(d)
-  cbind(down = d, nn_metrics(filter(nn_test, down == d)))))
-nn_preds   <- nn_test %>% transmute(pos_team_win = win, .pred_1 = wp)
 ```
 
 ```{r slide-helpers, include=FALSE}
