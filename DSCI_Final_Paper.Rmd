@@ -554,7 +554,225 @@ gam_all_spline_comparison <- bind_rows(
 ) %>%
   arrange(Log_Loss)
 ```
+---
+title: "College Football Win Probability - Logistic Regression"
+author: "Andreas Anastassiades"
+date: "2026-12-09"
+output:
+  pdf_document: default
+  html_document: default
+  word_document: default
+---
 
+```{r prepare-logistic-data}
+# Data for logistic regression
+logistic_data <- wp1_data %>%
+  select(
+    game_id, year, pos_team_win, pos_score_diff, game_secs_rem, down, distance, yards_to_goal, is_home, elo_diff
+  ) %>%
+  filter(
+    complete.cases(.), game_secs_rem > 0
+  ) %>%
+  mutate(down = factor(down))
+
+# Use earlier seasons for training and 2025 for testing
+logistic_train <- logistic_data %>%
+  filter(year <= 2024)
+logistic_test <- logistic_data %>%
+  filter(year == 2025)
+
+# Check the sample sizes and outcomes
+nrow(logistic_train)
+nrow(logistic_test)
+
+table(logistic_train$pos_team_win)
+table(logistic_test$pos_team_win)
+```
+```{r}
+# Baseline model: score difference and time remaining
+logistic_basic <- glm(
+  pos_team_win ~ pos_score_diff + game_secs_rem, data = logistic_train, family = binomial
+)
+summary(logistic_basic)
+```
+```{r}
+# Expanded logistic regression
+logistic_full <- glm(
+  pos_team_win ~ pos_score_diff * game_secs_rem + down + distance + yards_to_goal + is_home + elo_diff, data = logistic_train, family = binomial
+)
+summary(logistic_full)
+```
+```{r logistic-cv, cache=TRUE, results='hide'}
+# Using same log-loss measure as Gavin
+log_loss <- function(actual, predicted) {
+  yardstick::mn_log_loss_vec(
+    truth = factor(actual, levels = c(0, 1)), estimate = 1 - predicted, event_level = "first"
+  )
+}
+
+# Five-fold cross-validation, keeping games together
+set.seed(123)
+
+logistic_folds <- rsample::group_vfold_cv(
+  logistic_train, group = game_id, v = 5
+)
+# Storing results for both logistic regression versions
+cv_results <- data.frame(
+  fold = 1:5, basic = NA_real_, expanded = NA_real_
+)
+for (i in 1:5) {
+  fold_train <- rsample::analysis(logistic_folds$splits[[i]])
+  fold_valid <- rsample::assessment(logistic_folds$splits[[i]])
+
+  # Fitting the basic model
+  basic_fit <- glm(
+    formula(logistic_basic), data = fold_train, family = binomial
+  )
+
+  # Fitting the expanded model
+  full_fit <- glm(
+    formula(logistic_full), data = fold_train, family = binomial
+  )
+  # Predict win probabilities for the held out games
+  basic_prob <- predict(
+    basic_fit, newdata = fold_valid, type = "response")
+
+  full_prob <- predict(
+    full_fit, newdata = fold_valid, type = "response"
+  )
+  # Calculating log loss
+  cv_results$basic[i] <- log_loss(
+    fold_valid$pos_team_win, basic_prob
+  )
+
+  cv_results$expanded[i] <- log_loss(
+    fold_valid$pos_team_win, full_prob
+  )
+}
+
+# Showing each fold's results
+cv_results
+
+# Average log loss: lower is better
+colMeans(cv_results[, c("basic", "expanded")])
+
+saveRDS(cv_results, "logistic_cv_results.rds")
+```
+```{r}
+cv_table <- data.frame(
+  Fold = c(as.character(cv_results$fold), "Average"),
+  Basic = c(cv_results$basic, mean(cv_results$basic)),
+  Expanded = c(cv_results$expanded, mean(cv_results$expanded))
+)
+
+knitr::kable(
+  cv_table,
+  digits = 4,
+  col.names = c("Fold", "Basic log loss", "Expanded log loss"),
+  caption = "Five-fold cross-validation results for logistic regression"
+)
+```
+```{r}
+# Predict win probabilities on the 2025 test data
+logistic_test_prob <- predict(
+  logistic_full, newdata = logistic_test, type = "response"
+)
+# Evaluate probability predictions and classification accuracy
+logistic_test_results <- data.frame(
+  log_loss = log_loss(
+    logistic_test$pos_team_win, logistic_test_prob
+  ),
+  brier_score = mean(
+    (logistic_test_prob - logistic_test$pos_team_win)^2
+  ),
+  accuracy = mean(
+    (logistic_test_prob >= 0.5) == logistic_test$pos_team_win
+  )
+)
+knitr::kable(
+  logistic_test_results,
+  digits = 4, 
+  col.names = c("Log loss", "Brier score", "Accuracy"),
+  caption = "Expanded logistic regression test results"
+)
+```
+```{r logistic-calibration, echo=FALSE, fig.width=6, fig.height=5, fig.cap="Calibration of logistic regression predictions on the 2025 test season."}
+# Store our test predictions
+logistic_evaluation <- logistic_test %>%
+  mutate(predicted_prob = logistic_test_prob)
+# Calibration: compare predicted probabilities with actual win rates
+calibration <- logistic_evaluation %>%
+  mutate(
+    probability_group = cut(
+      predicted_prob, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE
+    )
+  ) %>%
+  group_by(probability_group) %>%
+  summarise(
+    mean_prediction = mean(predicted_prob), actual_win_rate = mean(pos_team_win), n = n(), .groups = "drop"
+  )
+
+ggplot(calibration, aes(mean_prediction, actual_win_rate)) + geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
+  geom_line(color = "blue") +
+  geom_point(color = "blue", size = 3) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(
+    title = "Logistic Regression Calibration: 2025", x = "Average predicted win probability", y = "Observed win rate"
+  ) +
+  theme_minimal()
+
+# Evaluating performance separately for each down
+logistic_by_down <- logistic_evaluation %>%
+  group_by(down) %>%
+  summarise(
+    plays = n(), log_loss = log_loss(pos_team_win, predicted_prob), brier_score = mean((predicted_prob - pos_team_win)^2), accuracy = mean((predicted_prob >= 0.5) == pos_team_win), .groups = "drop"
+  )
+knitr::kable(
+  logistic_by_down %>%
+    mutate(accuracy = paste0(round(100 * accuracy, 2), "%")),
+  digits = 4,
+  col.names = c("Down", "Plays", "Log loss", "Brier score", "Accuracy"),
+  caption = "Logistic regression performance by down on the 2025 test season."
+)
+```
+```{r}
+cv_plot_data <- tidyr::pivot_longer(
+  cv_results,
+  cols = c(basic, expanded),
+  names_to = "model",
+  values_to = "log_loss"
+)
+
+ggplot(cv_plot_data, aes(fold, log_loss, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = 1:5) +
+  scale_color_manual(
+    values = c(basic = "#D55E00", expanded = "#0072B2"),
+    labels = c(basic = "Basic", expanded = "Expanded")
+  ) +
+  labs(title = "Logistic Regression: Cross_Validation Performance",
+       subtitle = "Games kept together within folds; lower log loss is better",
+       x = "Validation fold",
+       y = "Log Loss",
+       color = "Model") +
+  theme_minimal(base_size = 12)
+```
+```{r}
+ggplot(logistic_by_down, aes(x = down, y = log_loss)) +
+  geom_point(size = 4, color = "#0072B2") +
+  geom_text(
+    aes(label = sprintf("%.4f", log_loss)),
+    vjust = -1, size = 4) +
+  coord_cartesian(ylim = c(0.38, 0.40)) +
+  labs(
+    title = "2025 Test Performance by Down",
+    subtitle = "Lower log loss is better; vertical axis is zoomed",
+    x = "Down",
+    y = "Log Loss"
+  ) +
+  theme_minimal(base_size = 12)
+```
 
 
 
