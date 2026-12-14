@@ -142,14 +142,6 @@ data_id <- list(nrow(wp1_data), sum(wp1_data$pos_team_win, na.rm = TRUE))
 ```{r logistic, include=FALSE, cache=TRUE, cache.extra=data_id}
 ```
 
-```{r nn-data, include=FALSE}
-```
-
-```{r nn-model, include=FALSE}
-# not knitr-cached on purpose: the paper's code already caches the tuning
-# results and the final model in .rds files
-```
-
 ```{r slide-objects, include=FALSE}
 # ---- Map the paper's object names to the names the slides use ---------------
 
@@ -488,97 +480,7 @@ cal_plot(gam_preds, "Final GAM Calibration: 2025", "darkgreen")
 :::
 :::::
 
-## Neural Network Method {.smaller}
 
-**Data**
-
-- 2023–2025 seasons, FBS vs. FBS games only
-- All downs; plays with missing pregame Elo removed
-- Outcome: did the team in possession win the game?
-
-**Model**
-
-- Single-hidden-layer neural network (nnet), predictors standardized, 5 networks averaged
-- Tuned with 5-fold cross-validation (folds grouped by game) on 2023–2024
-- Refit on 2023–2024 (`r format(nrow(nn_train), big.mark = ",")` plays), tested on 2025 (`r format(nrow(nn_test), big.mark = ",")` plays)
-
-**Features**
-
-- Game state: score differential, score differential × time, time remaining, down, distance, yards to goal
-- Context: pregame Elo difference, home/away, timeouts remaining (offense and defense)
-
-**Evaluation**
-
-- One combined model, with down as a feature
-- Log loss, Brier score and accuracy on the 2025 season, overall and by down
-
-## Tuning Parameters {.smaller}
-
-```{r nn-params, results='asis'}
-tibble(`Parameter` = c("size (hidden units)", "decay", "n_models", "maxit", "entropy"), `Tune or Set` = c("Tune on 3 and 5", "Tune on 0.01 and 0.1", "Tune: 2 networks, Final: 5", "Set on 300", "Set to TRUE"), `Description` = c("Number of nodes in the hidden layer. More units: more flexible, but more likely to overfit.", "Weight decay (penalty on large weights). Higher values: smoother fit, less overfitting.", "Number of networks averaged per prediction. Averaging reduces variance from random starting weights.", "Maximum number of training iterations.", "Fits the network to log-loss with a 0-1 output, which gives a win probability.")) %>%
-  slide_tbl(size = 0.8)
-```
-
-## Model Selection {.smaller}
-
-::::: {.columns}
-::: {.column style="width:48%"}
-```{r nn-sel, results='asis'}
-nn_cv %>%
-  transmute(`Hidden units` = size, Decay = decay,
-            `CV log loss (with Elo)` = with_elo, `CV log loss (no Elo)` = no_elo) %>%
-  slide_tbl(size = 0.9)
-```
-:::
-::: {.column style="width:48%"}
-- Selected: **`r nn_best$size` hidden units, decay = `r nn_best$decay`**
-- Decay 0.1 beat 0.01 at both sizes, with and without Elo
-- Removing Elo raised CV log loss from `r f4(nn_best$with_elo)` to `r f4(nn_best$no_elo)` (about `r sprintf("%.1f", 100 * (nn_best$no_elo / nn_best$with_elo - 1))`% worse)
-- Tuning barely mattered: spread is `r f4(diff(range(nn_cv$with_elo)))` with Elo and `r f4(diff(range(nn_cv$no_elo)))` without
-- Final model: 5 averaged networks
-:::
-:::::
-
-## Neural Network Results {.smaller}
-
-::::: {.columns}
-::: {.column style="width:55%"}
-Results:
-
-```{r nn-res, results='asis'}
-bind_rows(
-  nn_by_down %>% mutate(Down = paste0(down, c("st", "nd", "rd", "th")[down]),
-                        `CV log loss` = NA_character_),
-  nn_results %>% mutate(Down = "Overall", `CV log loss` = f4(nn_best$with_elo))) %>%
-  transmute(Down, `Test plays` = format(plays, big.mark = ","),
-            `CV log loss` = coalesce(`CV log loss`, "n/a"),
-            `Test log loss` = f4(log_loss), Brier = f4(brier), Accuracy = f4(accuracy)) %>%
-  slide_tbl(size = 0.85)
-```
-:::
-::: {.column style="width:42%"}
-Calibration:
-
-```{r nn-cal}
-cal_plot(nn_preds, "Neural Network Calibration: 2025", "#1F4E9E")
-```
-:::
-:::::
-
-## Comparison Between All Models
-
-```{r compare, results='asis'}
-tibble(
-  Model = c("Logistic regression", "GAM", "XGBoost", "Neural network"),
-  `CV log loss` = c(lr_full_cv, gam_cv_ll, xgb_best$mean, nn_best$with_elo),
-  `Test log loss` = c(lr_results$log_loss, gam_results$log_loss,
-                      xgb_results$log_loss, nn_results$log_loss),
-  `Brier score` = c(lr_results$brier, gam_results$brier,
-                    xgb_results$brier, nn_results$brier),
-  Accuracy = pct(c(lr_results$accuracy, gam_results$accuracy,
-                   xgb_results$accuracy, nn_results$accuracy))) %>%
-  slide_tbl(size = 1)
-```
 
 ## Limitations
 
