@@ -190,11 +190,6 @@ no_rec <- Tuning_mult_feats(wp1_no_rec, label = "No Receive 2nd Half")
 
 
 ```{r}
-preds_1 <- predict(final_wf, new_data = test, type = "prob")
-
-```
-
-```{r}
 #Data GAM
 gam_data <- wp1_data %>%
   dplyr::select(
