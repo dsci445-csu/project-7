@@ -1132,36 +1132,137 @@ calibration_plot(nn_preds, "Neural Network Calibration: 2025")
 ## Logistic Regression (Andreas)
 
 The expanded logistic regression performed better than the basic model in all five cross-validation folds. Average validation log loss decreased from 0.4475 to 0.3945, an improvement of approximately 11.9%. Based on these results, we selected the expanded model for testing on the 2025 season.
-
 ```{r}
+cv_table <- data.frame(
+  Fold = c(as.character(cv_results$fold), "Average"),
+  Basic = c(cv_results$basic, mean(cv_results$basic)),
+  Expanded = c(cv_results$expanded, mean(cv_results$expanded))
+)
 
+knitr::kable(
+  cv_table,
+  digits = 4,
+  col.names = c("Fold", "Basic log loss", "Expanded log loss"),
+  caption = "Five-fold cross-validation results for logistic regression"
+)
 ```
 
 ```{r}
+cv_plot_data <- tidyr::pivot_longer(
+  cv_results,
+  cols = c(basic, expanded),
+  names_to = "model",
+  values_to = "log_loss"
+)
 
+ggplot(cv_plot_data, aes(fold, log_loss, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = 1:5) +
+  scale_color_manual(
+    values = c(basic = "#D55E00", expanded = "#0072B2"),
+    labels = c(basic = "Basic", expanded = "Expanded")
+  ) +
+  labs(title = "Logistic Regression: Cross_Validation Performance",
+       subtitle = "Games kept together within folds; lower log loss is better",
+       x = "Validation fold",
+       y = "Log Loss",
+       color = "Model") +
+  theme_minimal(base_size = 12)
 ```
 
 The selected model achieved a test log loss of 0.3895, a Brier score of 0.1277, and accuracy of 81.36% using a 0.5 threshold. This accuracy represents predictions across individual play situations, rather than predictions made before each game. The test log loss was close to the cross-validation result, suggesting consistent predictive performance on the held-out season.
 
 ```{r}
 
+# Predict win probabilities on the 2025 test data
+logistic_test_prob <- predict(
+  logistic_full, newdata = logistic_test, type = "response"
+)
+# Evaluate probability predictions and classification accuracy
+logistic_test_results <- data.frame(
+  log_loss = log_loss(
+    logistic_test$pos_team_win, logistic_test_prob
+  ),
+  brier_score = mean(
+    (logistic_test_prob - logistic_test$pos_team_win)^2
+  ),
+  accuracy = mean(
+    (logistic_test_prob >= 0.5) == logistic_test$pos_team_win
+  )
+)
+knitr::kable(
+  logistic_test_results,
+  digits = 4, 
+  col.names = c("Log loss", "Brier score", "Accuracy"),
+  caption = "Expanded logistic regression test results"
+)
 ```
 
 The calibration plot showed that average predicted win probabilities generally matched observed win rates across probability groups. Although some deviations were present, the points followed the diagonal reference line reasonably closely.
 
 ```{r}
+# Store our test predictions
+logistic_evaluation <- logistic_test %>%
+  mutate(predicted_prob = logistic_test_prob)
+# Calibration: compare predicted probabilities with actual win rates
+calibration <- logistic_evaluation %>%
+  mutate(
+    probability_group = cut(
+      predicted_prob, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE
+    )
+  ) %>%
+  group_by(probability_group) %>%
+  summarise(
+    mean_prediction = mean(predicted_prob), actual_win_rate = mean(pos_team_win), n = n(), .groups = "drop"
+  )
 
+ggplot(calibration, aes(mean_prediction, actual_win_rate)) + geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
+  geom_line(color = "blue") +
+  geom_point(color = "blue", size = 3) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(
+    title = "Logistic Regression Calibration: 2025", x = "Average predicted win probability", y = "Observed win rate"
+  ) +
+  theme_minimal()
 ```
 
 Performance was similar across all four downs. Log loss was 0.3895 for first down, 0.3898 for second down, 0.3909 for third down, and 0.3859 for fourth down. Accuracy ranged from 81.25% to 81.67%. Fourth down had the lowest log loss, but the differences were small and may reflect differences in the game situations represented on each down.
 
 ```{r}
 
+# Evaluating performance separately for each down
+logistic_by_down <- logistic_evaluation %>%
+  group_by(down) %>%
+  summarise(
+    plays = n(), log_loss = log_loss(pos_team_win, predicted_prob), brier_score = mean((predicted_prob - pos_team_win)^2), accuracy = mean((predicted_prob >= 0.5) == pos_team_win), .groups = "drop"
+  )
+knitr::kable(
+  logistic_by_down %>%
+    mutate(accuracy = paste0(round(100 * accuracy, 2), "%")),
+  digits = 4,
+  col.names = c("Down", "Plays", "Log loss", "Brier score", "Accuracy"),
+  caption = "Logistic regression performance by down on the 2025 test season."
+)
 ```
 
 ```{r}
 
+ggplot(logistic_by_down, aes(x = down, y = log_loss)) +
+  geom_point(size = 4, color = "#0072B2") +
+  geom_text(
+    aes(label = sprintf("%.4f", log_loss)),
+    vjust = -1, size = 4) +
+  coord_cartesian(ylim = c(0.38, 0.40)) +
+  labs(
+    title = "2025 Test Performance by Down",
+    subtitle = "Lower log loss is better; vertical axis is zoomed",
+    x = "Down",
+    y = "Log Loss"
+  ) +
+  theme_minimal(base_size = 12)
 ```
+
 
 ## XGBoost (Gavin)
 
