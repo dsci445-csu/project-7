@@ -194,11 +194,6 @@ preds_1 <- predict(final_wf, new_data = test, type = "prob")
 
 ```
 #Neural network
----
-title: "Final neural network"
-output: html_document
-date: "2026-12-10"
----
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE)
