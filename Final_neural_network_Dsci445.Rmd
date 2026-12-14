@@ -1,0 +1,218 @@
+---
+title: "Final neural network"
+output: html_document
+date: "2026-12-10"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(cfbfastR)
+library(dplyr)
+library(nnet)
+
+train_seasons <- 2023:2024
+test_season   <- 2025
+seasons <- c(train_seasons, test_season)
+
+pbp <- load_cfb_pbp(seasons)
+
+games <- load_cfb_schedules(seasons) %>%
+  filter(!is.na(home_points), !is.na(away_points),
+         home_points != away_points) %>%
+  transmute(game_id,
+            sch_home = home_team, sch_away = away_team,
+            sch_home_pts = home_points, sch_away_pts = away_points,
+            home_elo = home_pregame_elo, away_elo = away_pregame_elo) %>%
+  distinct(game_id, .keep_all = TRUE)
+
+plays <- pbp %>%
+  inner_join(games, by = "game_id") %>%
+  filter(pos_team == sch_home | pos_team == sch_away) %>%
+  mutate(
+    is_home    = as.numeric(pos_team == sch_home),
+    win        = as.numeric(if_else(pos_team == sch_home,
+                                    sch_home_pts > sch_away_pts,
+                                    sch_away_pts > sch_home_pts)),
+    elo_diff   = if_else(pos_team == sch_home,
+                         home_elo - away_elo, away_elo - home_elo),   # NEW
+    secs_left  = TimeSecsRem + if_else(period <= 2, 1800, 0),
+    score_diff = pos_score_diff_start,
+    diff_time  = score_diff * exp(4 * (3600 - secs_left) / 3600),
+    pos_to     = pos_team_timeouts_rem_before,
+    def_to     = def_pos_team_timeouts_rem_before
+  ) %>%
+  filter(period %in% 1:4, down %in% 1:4,
+         between(TimeSecsRem, 0, 1800),
+         between(yards_to_goal, 1, 99), between(distance, 0, 99),
+         between(pos_to, 0, 3), between(def_to, 0, 3),
+         !is.na(score_diff), !is.na(win), !is.na(elo_diff)) %>%       # NEW
+  group_by(game_id, period) %>%
+  mutate(stuck = TimeSecsRem == if_else(period %in% c(1, 3), 1800, 900),
+         extra = stuck & cumsum(stuck) > 1) %>%
+  ungroup() %>%
+  filter(!extra) %>%
+  select(-stuck, -extra)
+
+train <- filter(plays, season %in% train_seasons)
+test  <- filter(plays, season == test_season)
+nrow(train); nrow(test)   # test should now be close to 138,367
+
+# ---- Model (combined only, Elo added) ----
+features <- c("score_diff", "diff_time", "secs_left", "down", "distance",
+              "yards_to_goal", "is_home", "pos_to", "def_to", "elo_diff")
+
+fit_wp <- function(data, size, decay, n_models) {
+  x <- scale(as.matrix(data[features]))
+  nets <- lapply(seq_len(n_models), function(i) {
+    set.seed(100 + i)
+    nnet(x, data$win, size = size, decay = decay,
+         entropy = TRUE, maxit = 300, trace = FALSE)
+  })
+  list(nets = nets, mu = attr(x, "scaled:center"), sdv = attr(x, "scaled:scale"))
+}
+
+predict_wp <- function(model, df) {
+  x <- scale(as.matrix(df[features]), center = model$mu, scale = model$sdv)
+  rowMeans(sapply(model$nets, function(m) as.numeric(predict(m, x))))
+}
+
+log_loss <- function(y, p) {
+  p <- pmin(pmax(p, 1e-6), 1 - 1e-6)
+  -mean(y * log(p) + (1 - y) * log(1 - p))
+}
+
+# ---- CV (combined model only) ----
+set.seed(123)
+game_ids   <- unique(train$game_id)
+fold_of    <- sample(rep(1:5, length.out = length(game_ids)))
+train$fold <- fold_of[match(train$game_id, game_ids)]
+
+settings <- expand.grid(size = c(3, 5), decay = c(0.01, 0.1))
+
+cv_results <- do.call(rbind, lapply(seq_len(nrow(settings)), function(i) {
+  ll <- sapply(1:5, function(k) {
+    m  <- fit_wp(filter(train, fold != k), settings$size[i], settings$decay[i], n_models = 2)
+    va <- filter(train, fold == k)
+    log_loss(va$win, predict_wp(m, va))
+  })
+  cat("size", settings$size[i], "| decay", settings$decay[i],
+      "| CV log loss", round(mean(ll), 4), "\n")
+  data.frame(settings[i, ], cv_log_loss = mean(ll), se = sd(ll) / sqrt(5))
+}))
+saveRDS(cv_results, "cv_results_elo.rds")
+
+best <- slice_min(cv_results, cv_log_loss, n = 1, with_ties = FALSE)
+
+# ---- Final fit & test ----
+model   <- fit_wp(train, best$size, best$decay, n_models = 5)
+test$wp <- predict_wp(model, test)
+
+eval_results <- bind_rows(
+  test %>% summarise(down = "all", n = n(), log_loss = log_loss(win, wp),
+                     brier = mean((wp - win)^2), accuracy = mean((wp > 0.5) == win)),
+  test %>% group_by(down = as.character(down)) %>%
+    summarise(n = n(), log_loss = log_loss(win, wp),
+              brier = mean((wp - win)^2), accuracy = mean((wp > 0.5) == win),
+              .groups = "drop")
+)
+eval_results
+
+saveRDS(model, "cfb_wp_model_elo.rds")
+write.csv(eval_results, "test_results_elo.csv", row.names = FALSE)
+```
+
+```{r}
+# Overall
+overall <- test %>%
+  summarise(plays = n(),
+            log_loss = log_loss(win, wp),
+            brier    = mean((wp - win)^2),
+            accuracy = mean((wp > 0.5) == win))
+overall
+
+# By down
+by_down <- test %>%
+  group_by(down) %>%
+  summarise(plays = n(),
+            log_loss = log_loss(win, wp),
+            brier    = mean((wp - win)^2),
+            accuracy = mean((wp > 0.5) == win),
+            .groups = "drop")
+by_down
+
+write.csv(overall, "nn_elo_overall.csv", row.names = FALSE)
+write.csv(by_down, "nn_elo_by_down.csv", row.names = FALSE)
+```
+```{r}
+library(ggplot2)
+
+calib <- test %>%
+  mutate(bin = cut(wp, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE)) %>%
+  group_by(bin) %>%
+  summarise(pred = mean(wp), actual = mean(win), n = n(), .groups = "drop")
+
+p <- ggplot(calib, aes(pred, actual)) +
+  geom_abline(linetype = "dashed", colour = "grey50") +
+  geom_line(colour = "#1f4e9c") +
+  geom_point(size = 3, colour = "#1f4e9c") +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Average predicted win probability", y = "Observed win rate",
+       title = "Neural Network Calibration: 2025") +
+  theme_minimal()
+print(p)
+
+ggsave("nn_elo_calibration.png", p, width = 6, height = 5, dpi = 300)
+```
+```{r}
+library(dplyr)
+
+metrics <- function(df) {
+  p <- pmin(pmax(df$wp, 1e-6), 1 - 1e-6)
+  data.frame(
+    plays    = nrow(df),
+    log_loss = -mean(df$win * log(p) + (1 - df$win) * log(1 - p)),
+    brier    = mean((df$wp - df$win)^2),
+    accuracy = mean((df$wp > 0.5) == df$win)
+  )
+}
+
+results <- bind_rows(
+  cbind(down = "Overall", metrics(test)),
+  cbind(down = "1", metrics(filter(test, down == 1))),
+  cbind(down = "2", metrics(filter(test, down == 2))),
+  cbind(down = "3", metrics(filter(test, down == 3))),
+  cbind(down = "4", metrics(filter(test, down == 4)))
+)
+
+results %>% mutate(across(log_loss:accuracy, ~ round(.x, 4)))
+
+write.csv(results, "nn_elo_results.csv", row.names = FALSE)
+```
+```{r}
+model   <- readRDS("cfb_wp_model_elo.rds")
+test$wp <- predict_wp(model, test)
+library(kableExtra)
+kable(print(results %>% mutate(across(log_loss:accuracy, ~ round(.x, 4)))))
+results %>%
+  mutate(across(log_loss:accuracy, ~ round(.x, 4))) %>%
+  kable(digits = 4, caption = "Final Model by Down (2025 Test Season)") %>%
+  kable_styling(full_width = FALSE)
+```
+
+```{r}
+cv_preds <- do.call(rbind, lapply(1:5, function(k) {
+  m  <- fit_wp(filter(train, fold != k), size = 3, decay = 0.1, n_models = 2)
+  va <- filter(train, fold == k)
+  data.frame(down = va$down, win = va$win, wp = predict_wp(m, va))
+}))
+
+cv_by_down <- cv_preds %>%
+  group_by(down) %>%
+  summarise(cv_log_loss = log_loss(win, wp), .groups = "drop")
+cv_by_down
+log_loss(cv_preds$win, cv_preds$wp)   # overall, should be about 0.4082
+```
+
