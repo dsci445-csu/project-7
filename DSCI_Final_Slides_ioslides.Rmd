@@ -407,7 +407,7 @@ cal_plot(gam_preds, "Final GAM Calibration: 2025", "darkgreen")
 
 - Single-hidden-layer neural network (nnet), predictors standardized, 5 networks averaged
 - Tuned with 5-fold cross-validation (folds grouped by game) on 2023–2024
-- Refit on 2023–2024 (242,639 plays), tested on 2025 (129,876 plays)
+- Refit on 2023–2024 (`r format(nrow(nn_train), big.mark = ",")` plays), tested on 2025 (`r format(nrow(nn_test), big.mark = ",")` plays)
 
 **Features**
 
