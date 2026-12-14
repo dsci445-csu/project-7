@@ -208,19 +208,7 @@ preds_1 <- predict(final_wf, new_data = test, type = "prob")
 
 
 
-```{r}
-#Calibration Plot
- preds %>%
-  mutate(bin = ntile(.pred_1, 10)) %>%
-  group_by(bin) %>%
-  summarise(pred_wp = mean(.pred_1), actual_wp = mean(pos_team_win == "1"), .groups = "drop") %>%
-  ggplot(aes(pred_wp, actual_wp)) +
-  geom_abline(linetype = 2) + geom_point() + geom_line() +
-  coord_equal(xlim = c(0,1), ylim = c(0,1)) +
-  labs(x = "Predicted Win Probability", y = "Observed Win Rate",
-       title ="XGBoost WP Calibration (2025 Test Season)") +
-  theme_bw()
-```
+
 
 
 
