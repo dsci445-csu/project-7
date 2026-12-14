@@ -51,14 +51,20 @@ knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
 # a chunk in DSCI_Final_Paper.Rmd, so knitr runs that exact code here.
 analysis_rmd <- "DSCI_Final_Paper.Rmd"
 stopifnot(file.exists(analysis_rmd))
-tmp_r <- tempfile(fileext = ".R")
-knitr::purl(analysis_rmd, output = tmp_r, documentation = 1, quiet = TRUE)
+x <- readLines(analysis_rmd, warn = FALSE, encoding = "UTF-8")
 keep <- c("packages", "download-data", "shared-data", "xgb-cv", "xgb-final", "gam-setup",
           "gam-screen", "gam-tune", "gam-final", "logistic", "nn-data", "nn-model", "helpers")
-hdr <- grep("^## ----", readLines(tmp_r), value = TRUE)
-absent <- keep[!vapply(keep, function(k) any(startsWith(hdr, paste0("## ----", k))), logical(1))]
+starts <- grep("^```[{]r ", x)
+ends <- grep("^```[[:space:]]*$", x)
+labs <- sub("^```[{]r ([^,} ]+).*$", "\\1", x[starts])
+absent <- setdiff(keep, labs)
 if (length(absent)) stop(analysis_rmd, " is missing these labeled chunks: ", paste(absent, collapse = ", "))
-knitr::read_chunk(tmp_r, labels = keep)
+code <- unlist(lapply(keep, function(k) {
+  i <- starts[labs == k]
+  j <- min(ends[ends > i])
+  c(paste("## ----", k, "----"), x[(i + 1):(j - 1)], "")
+}))
+knitr::read_chunk(lines = code)
 ```
 
 ```{r packages, include=FALSE}
