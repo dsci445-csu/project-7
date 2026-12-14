@@ -407,7 +407,153 @@ cv_by_down
 log_loss(cv_preds$win, cv_preds$wp)   # overall, should be about 0.4082
 ```
 
+```{r}
+#Data GAM
+gam_data <- wp1_data %>%
+  dplyr::select(
+    game_id, year, pos_team_win, pos_score_diff, game_secs_rem, down, distance, yards_to_goal, is_home, elo_diff
+  ) %>%
+  filter(
+    complete.cases(.), game_secs_rem > 0
+  ) %>%
+  mutate(
+    down = factor(down), pos_team_win = factor(pos_team_win, levels = c(0, 1))
+  )
 
+#Training data: 2023 and 2024
+gam_train <- gam_data %>%
+  filter(year <= 2024) %>%
+  dplyr::select(-year)
+
+# Testing data: 2025
+gam_test <- gam_data %>%
+  filter(year == 2025) %>%
+  dplyr::select(-year)
+```
+
+```{r}
+# Set up metrics, cross-validation, and model
+gam_metrics <- metric_set(mn_log_loss, brier_class, accuracy)
+
+set.seed(123)
+gam_folds <- group_vfold_cv(gam_train, group = game_id, v = 5)
+
+gam_spec <- logistic_reg() %>%
+  set_engine("glm") %>%
+  set_mode("classification")
+
+# Baseline recipe
+gam_base_rec <- recipe(
+  pos_team_win ~ pos_score_diff + game_secs_rem +
+    down + distance + yards_to_goal + is_home + elo_diff,
+  data = gam_train
+)
+
+# Compare different spline predictors
+gam_spline_recipes <- list(
+  "Baseline" = gam_base_rec,
+  "Score Spline" = gam_base_rec %>% step_ns(pos_score_diff, deg_free = 4),
+  "Time Spline" = gam_base_rec %>% step_ns(game_secs_rem, deg_free = 4),
+  "Yards Spline" = gam_base_rec %>% step_ns(yards_to_goal, deg_free = 4),
+  "Distance Spline" = gam_base_rec %>% step_ns(distance, deg_free = 4),
+  "ELO Spline" = gam_base_rec %>% step_ns(elo_diff, deg_free = 4),
+  "All Splines" = gam_base_rec %>%
+    step_ns(pos_score_diff, game_secs_rem, yards_to_goal,
+            distance, elo_diff, deg_free = 4)
+)
+
+# Cross-validation for each recipe
+gam_spline_results <- list()
+
+set.seed(123)
+for (i in names(gam_spline_recipes)) {
+  spline_wf <- workflow() %>%
+    add_model(gam_spec) %>%
+    add_recipe(gam_spline_recipes[[i]])
+
+  gam_spline_results[[i]] <- fit_resamples(
+    spline_wf, resamples = gam_folds, metrics = gam_metrics
+  ) %>%
+    collect_metrics() %>%
+    mutate(Model = i)
+}
+
+# Combine model results
+gam_spline_comparison <- bind_rows(gam_spline_results) %>%
+  dplyr::select(Model, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  rename(Log_Loss = mn_log_loss,
+         Brier_Score = brier_class,
+         Accuracy = accuracy) %>%
+  arrange(Log_Loss)
+```
+
+```{r}
+# Obtain baseline log loss
+baseline_loss <- gam_spline_comparison %>%
+  filter(Model == "Baseline") %>%
+  pull(Log_Loss)
+
+# Calculate percentage improvement over baseline
+gam_spline_comparison <- gam_spline_comparison %>%
+  mutate(
+    Improvement_Pct =
+      100 * (baseline_loss - Log_Loss) / baseline_loss
+  )
+```
+
+```{r}
+# Compare combinations of spline predictors
+gam_combination_recipes <- list(
+  "Score + Yards" = gam_base_rec %>%
+    step_ns(pos_score_diff, yards_to_goal, deg_free = 4),
+  "Score + Time" = gam_base_rec %>%
+    step_ns(pos_score_diff, game_secs_rem, deg_free = 4),
+  "Time + Yards" = gam_base_rec %>%
+    step_ns(game_secs_rem, yards_to_goal, deg_free = 4),
+  "Score + Time + Yards" = gam_base_rec %>%
+    step_ns(pos_score_diff, game_secs_rem, yards_to_goal, deg_free = 4),
+  "Score + Yards + Distance" = gam_base_rec %>%
+    step_ns(pos_score_diff, yards_to_goal, distance, deg_free = 4),
+  "Score + Yards + ELO" = gam_base_rec %>%
+    step_ns(pos_score_diff, yards_to_goal, elo_diff, deg_free = 4),
+  "Score + Time + Yards + Distance" = gam_base_rec %>%
+    step_ns(pos_score_diff, game_secs_rem, yards_to_goal,
+            distance, deg_free = 4)
+)
+
+# Cross-validation for each combination
+gam_combination_results <- list()
+
+set.seed(123)
+for (i in names(gam_combination_recipes)) {
+  combination_wf <- workflow() %>%
+    add_model(gam_spec) %>%
+    add_recipe(gam_combination_recipes[[i]])
+
+  gam_combination_results[[i]] <- fit_resamples(
+    combination_wf, resamples = gam_folds, metrics = gam_metrics
+  ) %>%
+    collect_metrics() %>%
+    mutate(Model = i)
+}
+
+# Combine results
+gam_combination_comparison <- bind_rows(gam_combination_results) %>%
+  dplyr::select(Model, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  rename(Log_Loss = mn_log_loss,
+         Brier_Score = brier_class,
+         Accuracy = accuracy) %>%
+  mutate(Improvement_Pct = 100 * (baseline_loss - Log_Loss) / baseline_loss) %>%
+  arrange(Log_Loss)
+
+# Compare individual and combined spline models
+gam_all_spline_comparison <- bind_rows(
+  gam_spline_comparison, gam_combination_comparison
+) %>%
+  arrange(Log_Loss)
+```
 
 
 
@@ -478,23 +624,215 @@ In the first stage of figuring out which model to use, I wanted to see if adding
 Once I narrowed down the spline predictors, I tweaked the degrees of freedom for each one to see how much flexibility would work best. The score difference seemed to shine with three degrees of freedom, while yards to goal and distance to a first down needed a bit more room to breathe, doing better with nine and ten degrees of freedom, respectively. Still, the differences in log loss among the various options were pretty minor, which meant that the model didn't seem to be overly affected by how flexible I made each predictor.
 
 ```{r}
+# Recipe with tunable degrees of freedom
+gam_df_rec <- gam_base_rec %>%
+  step_ns(pos_score_diff, deg_free = tune("score_df")) %>%
+  step_ns(yards_to_goal, deg_free = tune("yards_df")) %>%
+  step_ns(distance, deg_free = tune("distance_df"))
 
+gam_df_wf <- workflow() %>%
+  add_recipe(gam_df_rec) %>%
+  add_model(gam_spec)
+
+# Tune each predictor individually, holding the others at 4
+df_values <- 2:10
+
+gam_df_grid <- bind_rows(
+  tibble(score_df = df_values, yards_df = 4, distance_df = 4),
+  tibble(score_df = 4, yards_df = df_values, distance_df = 4),
+  tibble(score_df = 4, yards_df = 4, distance_df = df_values)
+) %>%
+  distinct()
+
+set.seed(123)
+gam_df_tune <- tune_grid(
+  gam_df_wf, resamples = gam_folds,
+  grid = gam_df_grid, metrics = gam_metrics
+)
+
+# Collect tuning results
+gam_df_results <- collect_metrics(gam_df_tune) %>%
+  dplyr::select(score_df, yards_df, distance_df, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  rename(Log_Loss = mn_log_loss,
+         Brier_Score = brier_class,
+         Accuracy = accuracy) %>%
+  arrange(Log_Loss)
+
+# Separate results by predictor
+score_df_results <- gam_df_results %>%
+  filter(yards_df == 4, distance_df == 4) %>%
+  dplyr::select(score_df, Log_Loss, Brier_Score, Accuracy)
+
+yards_df_results <- gam_df_results %>%
+  filter(score_df == 4, distance_df == 4) %>%
+  dplyr::select(yards_df, Log_Loss, Brier_Score, Accuracy)
+
+distance_df_results <- gam_df_results %>%
+  filter(score_df == 4, yards_df == 4) %>%
+  dplyr::select(distance_df, Log_Loss, Brier_Score, Accuracy)
+
+# Combine results for plotting
+gam_df_plot_data <- bind_rows(
+  score_df_results %>% rename(DF = score_df) %>%
+    mutate(Predictor = "Score Difference"),
+  yards_df_results %>% rename(DF = yards_df) %>%
+    mutate(Predictor = "Yards to Goal"),
+  distance_df_results %>% rename(DF = distance_df) %>%
+    mutate(Predictor = "Distance to First Down")
+)
+
+# Plot degrees of freedom against log loss
+ggplot(gam_df_plot_data, aes(x = DF, y = Log_Loss, color = Predictor)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  facet_wrap(~ Predictor, scales = "free_y") +
+  scale_x_continuous(breaks = 2:10) +
+  labs(title = "GAM Natural Spline Tuning",
+       subtitle = "Five-Fold Grouped Cross-Validation",
+       x = "Degrees of Freedom",
+       y = "Mean Log Loss") +
+  theme_minimal() +
+  theme(legend.position = "none")
 ```
 
 I ran some individual tuning tests and ended up narrowing things down to 30 different combinations to try out. The combo I picked gave me an average cross-validation log loss of 0.39919, which is about a 0.07% improvement over the baseline using logistic regression. So, while joint tuning did help a bit, the difference was pretty small considering how much more flexibility and time it took to run the computations.
 
 The biggest boost came when I included an interaction between the score difference and the time left in the game. That brought the average cross-validation log loss down to 0.39368, which is roughly a 1.38% improvement compared to the jointly tuned model without that interaction. This makes sense in football—when a team is ahead, their chance of winning becomes even more critical as time winds down. I did test out some other interactions, but they didn’t really help, so I decided to stick with just the score difference and time remaining interaction in the final model.
 
-```{r}
-
-```
-
 The table shows that the final GAM really outperformed everything else when we looked at the three evaluation metrics. It reduced the average cross-validation log loss by about 1.45% compared to the original logistic regression model. A big part of this improvement came from adding the interaction term instead of just focusing on the natural splines. So, based on these results, we decided to go with the jointly tuned GAM that included the score difference and time remaining interaction for testing in the 2025 season.
 
 We trained the final GAM using all 268,880 observations from the 2023 and 2024 seasons and then put it to the test with 138,367 observations from the 2025 season. The results were pretty solid, with a test log loss of 0.3902, a Brier score of 0.1278, and an accuracy rate of 81.33% when we used a classification threshold of 0.5.
 
 ```{r}
+# Joint tuning grid
+gam_joint_grid <- crossing(
+  score_df = c(3, 4),
+  yards_df = c(4, 7, 9),
+  distance_df = c(1, 3, 4, 9, 10)
+)
 
+# Five-fold grouped cross-validation
+set.seed(123)
+gam_joint_tune <- tune_grid(
+  gam_df_wf, resamples = gam_folds,
+  grid = gam_joint_grid, metrics = gam_metrics
+)
+
+# Collect joint tuning results
+gam_joint_results <- collect_metrics(gam_joint_tune) %>%
+  dplyr::select(score_df, yards_df, distance_df, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  rename(Log_Loss = mn_log_loss,
+         Brier_Score = brier_class,
+         Accuracy = accuracy) %>%
+  mutate(Improvement_Pct = 100 * (baseline_loss - Log_Loss) / baseline_loss) %>%
+  arrange(Log_Loss)
+
+# Select best tuning parameters
+gam_joint_best <- select_best(gam_joint_tune, metric = "mn_log_loss")
+
+# Compare linear distance against spline distance
+gam_distance_comparison <- gam_joint_results %>%
+  mutate(Model = if_else(distance_df == 1,
+                         "Linear Distance", "Spline Distance")) %>%
+  group_by(Model) %>%
+  slice_min(Log_Loss, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  dplyr::select(Model, score_df, yards_df, distance_df,
+                Log_Loss, Brier_Score, Accuracy) %>%
+  arrange(Log_Loss)
+
+# Function to create GAM workflows with interactions
+make_gam_interaction <- function(interaction = NULL) {
+  rec <- recipe(pos_team_win ~ ., data = gam_train) %>%
+    step_rm(game_id) %>%
+    step_dummy(all_nominal_predictors())
+
+  if (!is.null(interaction)) {
+    rec <- rec %>% step_interact(terms = interaction)
+  }
+
+  rec <- rec %>%
+    step_ns(pos_score_diff, deg_free = 3) %>%
+    step_ns(yards_to_goal, deg_free = 9) %>%
+    step_ns(distance, deg_free = 10)
+
+  workflow() %>%
+    add_recipe(rec) %>%
+    add_model(gam_spec)
+}
+
+# Compare different interaction terms
+gam_interaction_models <- list(
+  "No Interaction" = make_gam_interaction(),
+  "Score x Time" = make_gam_interaction(~ pos_score_diff:game_secs_rem),
+  "Down x Distance" = make_gam_interaction(~ starts_with("down_"):distance),
+  "Score x Yards" = make_gam_interaction(~ pos_score_diff:yards_to_goal),
+  "Yards x Time" = make_gam_interaction(~ yards_to_goal:game_secs_rem)
+)
+
+# Five-fold grouped cross-validation
+set.seed(123)
+gam_interaction_cv <- map(
+  gam_interaction_models,
+  function(wf) {
+    fit_resamples(wf, resamples = gam_folds, metrics = gam_metrics)
+  }
+)
+
+# Collect interaction results
+gam_interaction_results <- imap_dfr(
+  gam_interaction_cv,
+  function(result, model_name) {
+    collect_metrics(result) %>% mutate(Model = model_name)
+  }
+) %>%
+  dplyr::select(Model, .metric, mean) %>%
+  pivot_wider(names_from = .metric, values_from = mean) %>%
+  rename(Log_Loss = mn_log_loss,
+         Brier_Score = brier_class,
+         Accuracy = accuracy) %>%
+  arrange(Log_Loss)
+
+# Calculate improvement over the model without an interaction
+no_interaction_loss <- gam_interaction_results %>%
+  filter(Model == "No Interaction") %>%
+  pull(Log_Loss)
+
+gam_interaction_results <- gam_interaction_results %>%
+  mutate(Improvement_Pct = 100 * (no_interaction_loss - Log_Loss) /
+           no_interaction_loss)
+
+# Fit final GAM using the 2023-2024 training data
+gam_final_wf <- gam_interaction_models[["Score x Time"]]
+gam_final_fit <- gam_final_wf %>% fit(data = gam_train)
+
+# Generate predictions on the 2025 test data
+gam_final_preds <- gam_test %>%
+  bind_cols(
+    predict(gam_final_fit, new_data = gam_test, type = "prob"),
+    predict(gam_final_fit, new_data = gam_test, type = "class")
+  )
+
+# Calculate final test metrics
+gam_final_results <- data.frame(
+  Model = "Final GAM",
+  Log_Loss = mn_log_loss(gam_final_preds, truth = pos_team_win,
+                         .pred_0, event_level = "first")$.estimate,
+  Brier_Score = mean((gam_final_preds$.pred_1 -
+                       as.numeric(as.character(gam_final_preds$pos_team_win)))^2),
+  Accuracy = accuracy(gam_final_preds, truth = pos_team_win,
+                      estimate = .pred_class)$.estimate
+)
+
+gam_final_results
+
+# Extract final cross-validation results
+gam_final_cv_results <- gam_interaction_results %>%
+  filter(Model == "Score x Time") %>%
+  mutate(Model = "Cross-Validation") %>%
+  dplyr::select(Model, Log_Loss, Brier_Score, Accuracy)
 ```
 
 The test log loss came out a bit lower than the average cross-validation log loss of 0.3937, which is a good sign! It indicates that the model managed to perform well with games from a later season and didn’t really show signs of overfitting. With an accuracy of 81.33%, this means the model was able to correctly predict when the team with the ball would win in a pretty impressive number of individual play situations, rather than just guessing the winner before the game started.
@@ -502,7 +840,20 @@ The test log loss came out a bit lower than the average cross-validation log los
 To see if the model performed differently based on which down it was, I took a closer look at the log loss, Brier score, and accuracy for each of the four downs during the 2025 test season. Overall, the results were pretty consistent, with log loss between 0.3862 and 0.3918 and accuracy from 81.24% to 81.76%.
 
 ```{r}
-)
+gam_final_evaluation <- gam_final_preds %>%
+  mutate(predicted_prob = .pred_1, actual_win = as.numeric(as.character(pos_team_win)))
+
+# Evaluate performance by down
+gam_final_by_down <- gam_final_evaluation %>%
+  group_by(down) %>%
+  summarise(
+    plays = n(), log_loss = yardstick::mn_log_loss_vec(
+      factor(actual_win, levels = c(0, 1)), 1 - predicted_prob, event_level = "first"),
+    brier_score = mean((predicted_prob - actual_win)^2), accuracy = mean((predicted_prob >= 0.5) == actual_win),
+    .groups = "drop"
+  )
+
+gam_final_by_down
 ```
 
 When looking at the performance of different downs, fourth down stood out as the best across all three evaluation metrics we checked. Third down, on the other hand, had the highest log loss and Brier score, which isn't great. But honestly, the differences between the downs weren't that huge. One thing to keep in mind is that there were a lot fewer fourth down situations to analyze, so they might reflect a different set of game circumstances. For instance, teams on fourth down are usually in pretty critical moments, making the outcomes a bit easier to predict. Overall, though, it seems like the GAM did a solid job of keeping its predictive performance consistent across all four downs.
@@ -510,7 +861,29 @@ When looking at the performance of different downs, fourth down stood out as the
 We also took a look at the calibration plot to see how well the predicted win probabilities aligned with the actual win rates during the 2025 test season. If the model were perfectly calibrated, all the dots would line up perfectly with the 45-degree reference line, which means that the average predicted probability matches up with what actually happened in terms of wins.
 
 ```{r}
+# Group predicted probabilities into 10 bins
+gam_final_calibration <- gam_final_evaluation %>%
+  mutate(probability_group = cut(predicted_prob,
+                                 breaks = seq(0, 1, by = 0.1),
+                                 include.lowest = TRUE)) %>%
+  group_by(probability_group) %>%
+  summarise(
+    mean_prediction = mean(predicted_prob),
+    actual_win_rate = mean(actual_win),
+    n = n(),
+    .groups = "drop"
+  )
 
+# Calibration plot
+ggplot(gam_final_calibration, aes(x = mean_prediction, y = actual_win_rate)) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
+  geom_line(color = "darkgreen") +
+  geom_point(color = "darkgreen", size = 3) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(title = "Final GAM Calibration: 2025",
+       x = "Average Predicted Win Probability",
+       y = "Observed Win Rate") +
+  theme_minimal()
 ```
 
 The calibration plot shows that the GAM's predicted win probabilities generally matched the observed win rates, with all ten probability groups falling close to the reference line. The largest noticeable deviation occurred in the 20–30% predicted probability group, where the average predicted win probability was approximately 24.9%, compared to an observed win rate of 27.5%. The model also slightly overestimated win probability in the 80–90% group. However, none of the probability groups differed from their observed win rates by more than three percentage points. Overall, there was no clear pattern of consistent overestimation or underestimation, suggesting that the GAM produced reasonably well-calibrated win probabilities.
