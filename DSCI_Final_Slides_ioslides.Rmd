@@ -47,10 +47,8 @@ knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
                       out.width = "100%", dev = "png", dpi = 150)
 
 # ---- Pull the analysis code straight out of the paper -----------------------
-# Chunks are found by a distinctive line of code (or the chunk label), so the
-# paper does not need any special labels. Change the file name if yours differs.
 # Keep this file in the SAME FOLDER as the paper so the cached .rds files
-# (nn_cv_results.rds, cfb_wp_model_elo.rds) are shared and not recomputed.
+# (cfb_wp_model_elo.rds) are shared and not recomputed.
 analysis_rmd <- "DSCI_Final_Paper.Rmd"
 if (!file.exists(analysis_rmd))
   stop("Can't find ", analysis_rmd, " in ", getwd(),
