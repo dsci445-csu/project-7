@@ -13,16 +13,8 @@ header-includes:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.align = "center", fig.pos = "H")
 ```
-```{r, eval=FALSE}
 
-install.packages(
-  c("tidymodels", "xgboost", "cfbfastR", "dplyr", "purrr", "tidyr",
-    "ggplot2", "kableExtra"))
-```
-
-
-```{r}
-library(kableExtra)
+```{r packages, include=FALSE}
 library(cfbfastR)
 library(dplyr)
 library(purrr)
@@ -30,26 +22,31 @@ library(tidyr)
 library(ggplot2)
 library(tidymodels)
 library(xgboost)
+library(nnet)
 ```
 
-```{r}
-#Getting data
-
-pbp_raw <- map_dfr(2023:2025, function(yr) {
-  message("Loading ", yr)
-  load_cfb_pbp(seasons = yr) %>%
-    filter(home_team_division == "fbs", away_team_division == "fbs")
-})
-
+```{r download-data, include=FALSE}
+# Download once, keep only the columns used, and reuse the saved copy afterwards
+if (!file.exists("data_snapshot.rds")) {
+  cols <- c("game_id", "year", "season", "period", "TimeSecsRem", "home", "away",
+            "home_team_division", "away_team_division", "pos_team", "pos_team_score",
+            "def_pos_team_score", "home_team_pregame_elo", "away_team_pregame_elo",
+            "pos_team_timeouts_rem_before", "def_pos_team_timeouts_rem_before",
+            "pos_team_receives_2H_kickoff", "down", "distance", "yards_to_goal",
+            "pos_score_diff_start")
+  pbp_all <- map_dfr(2023:2025, function(yr) {
+    load_cfb_pbp(seasons = yr) %>% select(all_of(cols))
+  })
+  schedules <- load_cfb_schedules(2023:2025)
+  saveRDS(list(pbp = pbp_all, schedules = schedules), "data_snapshot.rds")
+}
+snapshot <- readRDS("data_snapshot.rds")
+data_id <- unname(tools::md5sum("data_snapshot.rds"))
 ```
 
-```{r}
-
-
-#Loading data and making variables for xgBoost
-
-
-pbp <- pbp_raw %>%
+```{r shared-data, include=FALSE}
+pbp <- snapshot$pbp %>%
+  filter(home_team_division == "fbs", away_team_division == "fbs") %>%
   mutate(
     home_score_now = if_else(pos_team == home, pos_team_score, def_pos_team_score),
     away_score_now = if_else(pos_team == home, def_pos_team_score, pos_team_score)
@@ -62,173 +59,322 @@ game_winner <- pbp %>%
             away_final = last(away_score_now), .groups = "drop") %>%
   mutate(home_win = as.integer(home_final > away_final))
 
-pbp <- pbp %>%
-  inner_join(select(game_winner, game_id, home_win), by = "game_id") %>%
-  mutate(pos_team_win = if_else(pos_team == home, home_win, 1L - home_win))
-
-#A bunch of variables that I created from summer research
 wp1_data <- pbp %>%
+  inner_join(select(game_winner, game_id, home_win), by = "game_id") %>%
   mutate(
+    pos_team_win   = if_else(pos_team == home, home_win, 1L - home_win),
     half           = if_else(period <= 2, 1L, 2L),
     game_secs_rem  = if_else(half == 1, TimeSecsRem + 1800, TimeSecsRem),
-    game_secs_rem  = if_else(period > 4, 0, game_secs_rem),   
+    game_secs_rem  = if_else(period > 4, 0, game_secs_rem),
     pos_score_diff = pos_team_score - def_pos_team_score,
     pos_elo  = if_else(pos_team == home, home_team_pregame_elo, away_team_pregame_elo),
     def_elo  = if_else(pos_team == home, away_team_pregame_elo, home_team_pregame_elo),
     elo_diff = pos_elo - def_elo,
     is_home  = as.integer(pos_team == home),
-    offense_tm =  pos_team_timeouts_rem_before,
-    defense_tm = def_pos_team_timeouts_rem_before,
+    offense_tm  = pos_team_timeouts_rem_before,
+    defense_tm  = def_pos_team_timeouts_rem_before,
     recieves_2H = as.integer(pos_team_receives_2H_kickoff)
   ) %>%
-  filter(down %in% 1:4, !is.na(pos_team_win), !is.na(yards_to_goal), !is.na(distance), distance > 0)
+  filter(down %in% 1:4, !is.na(pos_team_win), !is.na(yards_to_goal),
+         !is.na(distance), distance > 0)
 
+# Log loss with light clipping (neural network)
+log_loss <- function(y, p) {
+  p <- pmin(pmax(p, 1e-6), 1 - 1e-6)
+  -mean(y * log(p) + (1 - y) * log(1 - p))
+}
 
-#Simple features looking at score difference, down, and amount of time left in game
-wp1_feats_1 <- c("down","pos_score_diff", "game_secs_rem")
-
-
-#Incorporating majority of game-state variables in data set that don't have crossover
-wp1_feats_2 <- c("down", "pos_score_diff", "game_secs_rem",
-               "yards_to_goal", "distance", "is_home", "elo_diff",
-               "offense_tm", "defense_tm","recieves_2H")
-
-#Does team strength matter?
-wp1_no_elo <- c("down", "pos_score_diff", "game_secs_rem",
-               "yards_to_goal", "distance", "is_home",
-               "offense_tm", "defense_tm","recieves_2H")
-
-#Do timeouts matter?
-wp1_no_tm <-  c("down", "pos_score_diff", "game_secs_rem",
-               "yards_to_goal", "distance", "is_home", "recieves_2H", "elo_diff")
-
-#Does home field help?
-wp1_no_home <- c("down", "pos_score_diff", "game_secs_rem",
-               "yards_to_goal", "distance", "elo_diff",
-               "offense_tm", "defense_tm","recieves_2H")
-
-#Does receiving after half help?
-wp1_no_rec <- c("down", "pos_score_diff", "game_secs_rem",
-               "yards_to_goal", "distance", "is_home", "elo_diff",
-               "offense_tm", "defense_tm")
+# yardstick log loss for 0/1 outcomes (logistic regression and GAM)
+ll_exact <- function(actual, predicted) {
+  yardstick::mn_log_loss_vec(
+    truth = factor(actual, levels = c(0, 1)), estimate = 1 - predicted,
+    event_level = "first")
+}
 ```
 
+```{r xgb-cv, include=FALSE, cache=TRUE, cache.extra=data_id}
+full_feats <- c("down", "pos_score_diff", "game_secs_rem", "yards_to_goal",
+                "distance", "is_home", "elo_diff", "offense_tm", "defense_tm",
+                "recieves_2H")
+feature_sets <- list(
+  "Simple Model"        = c("down", "pos_score_diff", "game_secs_rem"),
+  "Full Model"          = full_feats,
+  "No ELO"              = setdiff(full_feats, "elo_diff"),
+  "No TM"               = setdiff(full_feats, c("offense_tm", "defense_tm")),
+  "No Home"             = setdiff(full_feats, "is_home"),
+  "No Receive 2nd Half" = setdiff(full_feats, "recieves_2H")
+)
 
-```{r}
-df <- wp1_data %>%
-  select(game_id,year, pos_team_win, all_of(wp1_feats_2)) %>%
+xgb_data <- wp1_data %>%
+  select(game_id, year, pos_team_win, all_of(full_feats)) %>%
   mutate(pos_team_win = factor(pos_team_win, levels = c("0", "1")))
 
-#TRAIN AND TEST Seperated by seasons so doesn't leak answers to data or patterns from a season
-#random game based splits of data and 5 fold cross validation for tuning
 set.seed(123)
-train <- df %>% filter(year <= 2024)
-test  <- df %>% filter(year == 2025)
-fold <- group_vfold_cv(train, group = game_id, v = 5)
+xgb_train <- xgb_data %>% filter(year <= 2024)
+xgb_test  <- xgb_data %>% filter(year == 2025)
+xgb_folds <- group_vfold_cv(xgb_train, group = game_id, v = 5)
 
-
-
-#Model Spec
-#Had to look up this nthread to speed run time going to save output 
 spec <- boost_tree(trees = tune(), tree_depth = tune(), learn_rate = 0.1,
-  min_n = tune(), sample_size = 0.8) %>%
+                   min_n = tune(), sample_size = 0.8) %>%
   set_engine("xgboost", nthread = parallel::detectCores()) %>%
   set_mode("classification")
 
+tune_table <- crossing(trees = c(100, 250, 500), tree_depth = c(5, 7), min_n = c(10, 30))
 
-
-#Workflow
-
-Tuning_mult_feats <- function(feats, label){
-  rec <- recipe(reformulate(feats, response = "pos_team_win"), data = train)
-  
+tune_feats <- function(label) {
+  set.seed(123)
   wf <- workflow() %>%
-  add_recipe(rec) %>%
-  add_model(spec)
-  
-  cv_tune <- tune_grid(wf, resamples = fold, grid = tune_table, metrics = metric_set(mn_log_loss))
-
-  
-  show_best(cv_tune, metric = "mn_log_loss", n = 1) %>%
+    add_recipe(recipe(reformulate(feature_sets[[label]], response = "pos_team_win"),
+                      data = xgb_train)) %>%
+    add_model(spec)
+  tune_grid(wf, resamples = xgb_folds, grid = tune_table,
+            metrics = metric_set(mn_log_loss)) %>%
+    show_best(metric = "mn_log_loss", n = 1) %>%
     mutate(model = label)
-
-  
 }
 
+xgb_cv <- bind_rows(lapply(names(feature_sets), tune_feats)) %>% arrange(mean)
+```
 
-#had to look up this crossing function
-tune_table <- crossing(
-  trees = c(100, 250, 500),
-  tree_depth = c(5, 7),
-  min_n = c(10, 30)
+```{r xgb-final, include=FALSE, cache=TRUE, dependson="xgb-cv"}
+xgb_best <- xgb_cv %>% slice(1)
+
+final_spec <- boost_tree(trees = xgb_best$trees, tree_depth = xgb_best$tree_depth,
+                         learn_rate = 0.1, min_n = xgb_best$min_n, sample_size = 0.8) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+set.seed(123)
+final_wf <- workflow() %>%
+  add_model(final_spec) %>%
+  add_recipe(recipe(reformulate(feature_sets[[xgb_best$model]], response = "pos_team_win"),
+                    data = xgb_train)) %>%
+  fit(data = xgb_train)
+
+xgb_preds <- augment(final_wf, new_data = xgb_test)
+
+xgb_results <- data.frame(
+  plays    = nrow(xgb_preds),
+  log_loss = mn_log_loss(xgb_preds, truth = pos_team_win, .pred_0)$.estimate,
+  brier    = brier_class(xgb_preds, truth = pos_team_win, .pred_0)$.estimate,
+  accuracy = yardstick::accuracy(xgb_preds, truth = pos_team_win, estimate = .pred_class)$.estimate
+)
+
+xgb_by_down <- bind_rows(
+  xgb_preds %>% group_by(down) %>% mn_log_loss(truth = pos_team_win, .pred_0),
+  xgb_preds %>% group_by(down) %>% brier_class(truth = pos_team_win, .pred_0),
+  xgb_preds %>% group_by(down) %>% yardstick::accuracy(truth = pos_team_win, estimate = .pred_class)
+) %>%
+  select(down, .metric, .estimate) %>%
+  pivot_wider(names_from = .metric, values_from = .estimate) %>%
+  rename(log_loss = mn_log_loss, brier = brier_class)
+```
+
+```{r gam-setup, include=FALSE}
+gam_data <- wp1_data %>%
+  dplyr::select(game_id, year, pos_team_win, pos_score_diff, game_secs_rem, down,
+                distance, yards_to_goal, is_home, elo_diff) %>%
+  filter(complete.cases(.), game_secs_rem > 0) %>%
+  mutate(down = factor(down), pos_team_win = factor(pos_team_win, levels = c(0, 1)))
+
+gam_train <- gam_data %>% filter(year <= 2024) %>% dplyr::select(-year)
+gam_test  <- gam_data %>% filter(year == 2025) %>% dplyr::select(-year)
+
+gam_metrics <- metric_set(mn_log_loss, brier_class, accuracy)
+set.seed(123)
+gam_folds <- group_vfold_cv(gam_train, group = game_id, v = 5)
+
+gam_spec <- logistic_reg() %>% set_engine("glm") %>% set_mode("classification")
+
+gam_base_rec <- recipe(
+  pos_team_win ~ pos_score_diff + game_secs_rem + down + distance +
+    yards_to_goal + is_home + elo_diff,
+  data = gam_train
+)
+
+# One row per model with the three cross-validation metrics
+gam_wide <- function(metrics_tbl) {
+  metrics_tbl %>%
+    pivot_wider(names_from = .metric, values_from = mean) %>%
+    rename(Log_Loss = mn_log_loss, Brier_Score = brier_class, Accuracy = accuracy) %>%
+    arrange(Log_Loss)
+}
+```
+
+```{r gam-screen, include=FALSE, cache=TRUE, cache.extra=data_id}
+ns4 <- function(...) gam_base_rec %>% step_ns(..., deg_free = 4)
+
+gam_recipes <- list(
+  "Baseline"        = gam_base_rec,
+  "Score Spline"    = ns4(pos_score_diff),
+  "Time Spline"     = ns4(game_secs_rem),
+  "Yards Spline"    = ns4(yards_to_goal),
+  "Distance Spline" = ns4(distance),
+  "ELO Spline"      = ns4(elo_diff),
+  "All Splines"     = ns4(pos_score_diff, game_secs_rem, yards_to_goal, distance, elo_diff),
+  "Score + Yards"   = ns4(pos_score_diff, yards_to_goal),
+  "Score + Time"    = ns4(pos_score_diff, game_secs_rem),
+  "Time + Yards"    = ns4(game_secs_rem, yards_to_goal),
+  "Score + Time + Yards"     = ns4(pos_score_diff, game_secs_rem, yards_to_goal),
+  "Score + Yards + Distance" = ns4(pos_score_diff, yards_to_goal, distance),
+  "Score + Yards + ELO"      = ns4(pos_score_diff, yards_to_goal, elo_diff),
+  "Score + Time + Yards + Distance" =
+    ns4(pos_score_diff, game_secs_rem, yards_to_goal, distance)
 )
 
 set.seed(123)
-simple <- Tuning_mult_feats(wp1_feats_1, label = "Simple Model")
+gam_screen <- imap_dfr(gam_recipes, function(rec, name) {
+  workflow() %>%
+    add_model(gam_spec) %>%
+    add_recipe(rec) %>%
+    fit_resamples(resamples = gam_folds, metrics = gam_metrics) %>%
+    collect_metrics() %>%
+    dplyr::select(.metric, mean) %>%
+    mutate(Model = name)
+}) %>%
+  gam_wide()
 
-
-set.seed(123)
-full <- Tuning_mult_feats(wp1_feats_2, label = "Full Model")
-
-
-set.seed(123)
-no_elo <- Tuning_mult_feats(wp1_no_elo, label = "No ELO")
-
-
-set.seed(123)
-no_tm <- Tuning_mult_feats(wp1_no_tm, label = "No TM")
-
-set.seed(123)
-no_home <- Tuning_mult_feats(wp1_no_home, label = "No Home")
-
-set.seed(123)
-no_rec <- Tuning_mult_feats(wp1_no_rec, label = "No Receive 2nd Half")
-
+baseline_loss <- gam_screen$Log_Loss[gam_screen$Model == "Baseline"]
 ```
 
+```{r gam-tune, include=FALSE, cache=TRUE, cache.extra=data_id}
+gam_df_wf <- workflow() %>%
+  add_recipe(gam_base_rec %>%
+               step_ns(pos_score_diff, deg_free = tune("score_df")) %>%
+               step_ns(yards_to_goal, deg_free = tune("yards_df")) %>%
+               step_ns(distance, deg_free = tune("distance_df"))) %>%
+  add_model(gam_spec)
 
+run_grid <- function(grid) {
+  set.seed(123)
+  tune_grid(gam_df_wf, resamples = gam_folds, grid = grid, metrics = gam_metrics) %>%
+    collect_metrics() %>%
+    dplyr::select(score_df, yards_df, distance_df, .metric, mean) %>%
+    gam_wide()
+}
 
+# Tune each predictor on its own, holding the others at 4
+gam_single <- run_grid(distinct(bind_rows(
+  tibble(score_df = 2:10, yards_df = 4, distance_df = 4),
+  tibble(score_df = 4, yards_df = 2:10, distance_df = 4),
+  tibble(score_df = 4, yards_df = 4, distance_df = 2:10)
+)))
 
-```{r}
-preds_1 <- predict(final_wf, new_data = test, type = "prob")
+# Joint tuning
+gam_joint <- run_grid(crossing(score_df = c(3, 4), yards_df = c(4, 7, 9),
+                               distance_df = c(1, 3, 4, 9, 10)))
+gam_best <- gam_joint %>% slice(1)
 
+make_gam_interaction <- function(interaction = NULL) {
+  rec <- recipe(pos_team_win ~ ., data = gam_train) %>%
+    step_rm(game_id) %>%
+    step_dummy(all_nominal_predictors())
+  if (!is.null(interaction)) rec <- rec %>% step_interact(terms = interaction)
+  rec <- rec %>%
+    step_ns(pos_score_diff, deg_free = gam_best$score_df) %>%
+    step_ns(yards_to_goal, deg_free = gam_best$yards_df) %>%
+    step_ns(distance, deg_free = gam_best$distance_df)
+  workflow() %>% add_recipe(rec) %>% add_model(gam_spec)
+}
+
+gam_interaction_models <- list(
+  "No Interaction"  = make_gam_interaction(),
+  "Score x Time"    = make_gam_interaction(~ pos_score_diff:game_secs_rem),
+  "Down x Distance" = make_gam_interaction(~ starts_with("down_"):distance),
+  "Score x Yards"   = make_gam_interaction(~ pos_score_diff:yards_to_goal),
+  "Yards x Time"    = make_gam_interaction(~ yards_to_goal:game_secs_rem)
+)
+
+set.seed(123)
+gam_inter <- imap_dfr(gam_interaction_models, function(wf, name) {
+  fit_resamples(wf, resamples = gam_folds, metrics = gam_metrics) %>%
+    collect_metrics() %>%
+    dplyr::select(.metric, mean) %>%
+    mutate(Model = name)
+}) %>%
+  gam_wide()
 ```
-#Neural network
 
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE)
+```{r gam-final, include=FALSE, cache=TRUE, dependson="gam-tune"}
+gam_final_fit <- gam_interaction_models[["Score x Time"]] %>% fit(data = gam_train)
+
+gam_preds <- gam_test %>%
+  bind_cols(predict(gam_final_fit, new_data = gam_test, type = "prob"),
+            predict(gam_final_fit, new_data = gam_test, type = "class"))
+
+gam_eval <- gam_preds %>% mutate(y = as.numeric(as.character(pos_team_win)))
+
+gam_results <- gam_eval %>%
+  summarise(plays = n(), log_loss = ll_exact(y, .pred_1),
+            brier = mean((.pred_1 - y)^2), accuracy = mean((.pred_1 >= 0.5) == y))
+
+gam_by_down <- gam_eval %>%
+  group_by(down) %>%
+  summarise(plays = n(), log_loss = ll_exact(y, .pred_1),
+            brier = mean((.pred_1 - y)^2), accuracy = mean((.pred_1 >= 0.5) == y),
+            .groups = "drop")
 ```
 
-```{r}
-library(cfbfastR)
-library(dplyr)
-library(nnet)
+```{r logistic, include=FALSE, cache=TRUE, cache.extra=data_id}
+lr_data <- wp1_data %>%
+  select(game_id, year, pos_team_win, pos_score_diff, game_secs_rem, down,
+         distance, yards_to_goal, is_home, elo_diff) %>%
+  filter(complete.cases(.), game_secs_rem > 0) %>%
+  mutate(down = factor(down))
 
-train_seasons <- 2023:2024
-test_season   <- 2025
-seasons <- c(train_seasons, test_season)
+lr_train <- lr_data %>% filter(year <= 2024)
+lr_test  <- lr_data %>% filter(year == 2025)
 
-pbp <- load_cfb_pbp(seasons)
+lr_basic <- pos_team_win ~ pos_score_diff + game_secs_rem
+lr_full  <- pos_team_win ~ pos_score_diff * game_secs_rem + down + distance +
+  yards_to_goal + is_home + elo_diff
 
-games <- load_cfb_schedules(seasons) %>%
-  filter(!is.na(home_points), !is.na(away_points),
-         home_points != away_points) %>%
+set.seed(123)
+lr_folds <- rsample::group_vfold_cv(lr_train, group = game_id, v = 5)
+
+lr_cv <- map_dfr(1:5, function(i) {
+  tr <- rsample::analysis(lr_folds$splits[[i]])
+  va <- rsample::assessment(lr_folds$splits[[i]])
+  score <- function(f) {
+    fit <- glm(f, data = tr, family = binomial)
+    ll_exact(va$pos_team_win, predict(fit, newdata = va, type = "response"))
+  }
+  data.frame(fold = i, basic = score(lr_basic), expanded = score(lr_full))
+})
+
+lr_fit <- glm(lr_full, data = lr_train, family = binomial)
+lr_preds <- lr_test %>% mutate(.pred_1 = predict(lr_fit, newdata = lr_test, type = "response"))
+
+lr_results <- lr_preds %>%
+  summarise(plays = n(), log_loss = ll_exact(pos_team_win, .pred_1),
+            brier = mean((.pred_1 - pos_team_win)^2),
+            accuracy = mean((.pred_1 >= 0.5) == pos_team_win))
+
+lr_by_down <- lr_preds %>%
+  group_by(down) %>%
+  summarise(plays = n(), log_loss = ll_exact(pos_team_win, .pred_1),
+            brier = mean((.pred_1 - pos_team_win)^2),
+            accuracy = mean((.pred_1 >= 0.5) == pos_team_win), .groups = "drop")
+```
+
+```{r nn-data, include=FALSE}
+nn_games <- snapshot$schedules %>%
+  filter(!is.na(home_points), !is.na(away_points), home_points != away_points) %>%
   transmute(game_id,
             sch_home = home_team, sch_away = away_team,
             sch_home_pts = home_points, sch_away_pts = away_points,
             home_elo = home_pregame_elo, away_elo = away_pregame_elo) %>%
   distinct(game_id, .keep_all = TRUE)
 
-plays <- pbp %>%
-  inner_join(games, by = "game_id") %>%
+nn_plays <- snapshot$pbp %>%
+  inner_join(nn_games, by = "game_id") %>%
   filter(pos_team == sch_home | pos_team == sch_away) %>%
   mutate(
     is_home    = as.numeric(pos_team == sch_home),
     win        = as.numeric(if_else(pos_team == sch_home,
                                     sch_home_pts > sch_away_pts,
                                     sch_away_pts > sch_home_pts)),
-    elo_diff   = if_else(pos_team == sch_home,
-                         home_elo - away_elo, away_elo - home_elo),   # NEW
+    elo_diff   = if_else(pos_team == sch_home, home_elo - away_elo, away_elo - home_elo),
     secs_left  = TimeSecsRem + if_else(period <= 2, 1800, 0),
     score_diff = pos_score_diff_start,
     diff_time  = score_diff * exp(4 * (3600 - secs_left) / 3600),
@@ -239,7 +385,7 @@ plays <- pbp %>%
          between(TimeSecsRem, 0, 1800),
          between(yards_to_goal, 1, 99), between(distance, 0, 99),
          between(pos_to, 0, 3), between(def_to, 0, 3),
-         !is.na(score_diff), !is.na(win), !is.na(elo_diff)) %>%       # NEW
+         !is.na(score_diff), !is.na(win), !is.na(elo_diff)) %>%
   group_by(game_id, period) %>%
   mutate(stuck = TimeSecsRem == if_else(period %in% c(1, 3), 1800, 900),
          extra = stuck & cumsum(stuck) > 1) %>%
@@ -247,537 +393,87 @@ plays <- pbp %>%
   filter(!extra) %>%
   select(-stuck, -extra)
 
-train <- filter(plays, season %in% train_seasons)
-test  <- filter(plays, season == test_season)
-nrow(train); nrow(test)   # test should now be close to 138,367
+nn_train <- filter(nn_plays, season %in% 2023:2024)
+nn_test  <- filter(nn_plays, season == 2025)
 
-# ---- Model (combined only, Elo added) ----
-features <- c("score_diff", "diff_time", "secs_left", "down", "distance",
-              "yards_to_goal", "is_home", "pos_to", "def_to", "elo_diff")
+set.seed(123)
+nn_ids <- unique(nn_train$game_id)
+nn_fold <- sample(rep(1:5, length.out = length(nn_ids)))
+nn_train$fold <- nn_fold[match(nn_train$game_id, nn_ids)]
 
-fit_wp <- function(data, size, decay, n_models) {
+nn_features <- c("score_diff", "diff_time", "secs_left", "down", "distance",
+                 "yards_to_goal", "is_home", "pos_to", "def_to", "elo_diff")
+
+fit_wp <- function(data, features, size, decay, n_models) {
   x <- scale(as.matrix(data[features]))
   nets <- lapply(seq_len(n_models), function(i) {
     set.seed(100 + i)
     nnet(x, data$win, size = size, decay = decay,
          entropy = TRUE, maxit = 300, trace = FALSE)
   })
-  list(nets = nets, mu = attr(x, "scaled:center"), sdv = attr(x, "scaled:scale"))
+  list(nets = nets, features = features,
+       mu = attr(x, "scaled:center"), sdv = attr(x, "scaled:scale"))
 }
 
 predict_wp <- function(model, df) {
-  x <- scale(as.matrix(df[features]), center = model$mu, scale = model$sdv)
+  x <- scale(as.matrix(df[model$features]), center = model$mu, scale = model$sdv)
   rowMeans(sapply(model$nets, function(m) as.numeric(predict(m, x))))
 }
+```
 
-log_loss <- function(y, p) {
-  p <- pmin(pmax(p, 1e-6), 1 - 1e-6)
-  -mean(y * log(p) + (1 - y) * log(1 - p))
-}
-
-# ---- CV (combined model only) ----
-set.seed(123)
-game_ids   <- unique(train$game_id)
-fold_of    <- sample(rep(1:5, length.out = length(game_ids)))
-train$fold <- fold_of[match(train$game_id, game_ids)]
-
-settings <- expand.grid(size = c(3, 5), decay = c(0.01, 0.1))
-
-cv_results <- do.call(rbind, lapply(seq_len(nrow(settings)), function(i) {
-  ll <- sapply(1:5, function(k) {
-    m  <- fit_wp(filter(train, fold != k), settings$size[i], settings$decay[i], n_models = 2)
-    va <- filter(train, fold == k)
+```{r nn-model, include=FALSE, cache=TRUE, cache.extra=data_id}
+nn_cv_loss <- function(features, size, decay) {
+  mean(sapply(1:5, function(k) {
+    m  <- fit_wp(filter(nn_train, fold != k), features, size, decay, n_models = 2)
+    va <- filter(nn_train, fold == k)
     log_loss(va$win, predict_wp(m, va))
-  })
-  cat("size", settings$size[i], "| decay", settings$decay[i],
-      "| CV log loss", round(mean(ll), 4), "\n")
-  data.frame(settings[i, ], cv_log_loss = mean(ll), se = sd(ll) / sqrt(5))
-}))
-saveRDS(cv_results, "cv_results_elo.rds")
-
-best <- slice_min(cv_results, cv_log_loss, n = 1, with_ties = FALSE)
-
-# ---- Final fit & test ----
-model   <- fit_wp(train, best$size, best$decay, n_models = 5)
-test$wp <- predict_wp(model, test)
-
-eval_results <- bind_rows(
-  test %>% summarise(down = "all", n = n(), log_loss = log_loss(win, wp),
-                     brier = mean((wp - win)^2), accuracy = mean((wp > 0.5) == win)),
-  test %>% group_by(down = as.character(down)) %>%
-    summarise(n = n(), log_loss = log_loss(win, wp),
-              brier = mean((wp - win)^2), accuracy = mean((wp > 0.5) == win),
-              .groups = "drop")
-)
-eval_results
-
-saveRDS(model, "cfb_wp_model_elo.rds")
-write.csv(eval_results, "test_results_elo.csv", row.names = FALSE)
-```
-
-```{r}
-# Overall
-overall <- test %>%
-  summarise(plays = n(),
-            log_loss = log_loss(win, wp),
-            brier    = mean((wp - win)^2),
-            accuracy = mean((wp > 0.5) == win))
-overall
-
-# By down
-by_down <- test %>%
-  group_by(down) %>%
-  summarise(plays = n(),
-            log_loss = log_loss(win, wp),
-            brier    = mean((wp - win)^2),
-            accuracy = mean((wp > 0.5) == win),
-            .groups = "drop")
-by_down
-
-write.csv(overall, "nn_elo_overall.csv", row.names = FALSE)
-write.csv(by_down, "nn_elo_by_down.csv", row.names = FALSE)
-```
-```{r}
-library(ggplot2)
-
-calib <- test %>%
-  mutate(bin = cut(wp, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE)) %>%
-  group_by(bin) %>%
-  summarise(pred = mean(wp), actual = mean(win), n = n(), .groups = "drop")
-
-p <- ggplot(calib, aes(pred, actual)) +
-  geom_abline(linetype = "dashed", colour = "grey50") +
-  geom_line(colour = "#1f4e9c") +
-  geom_point(size = 3, colour = "#1f4e9c") +
-  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
-  labs(x = "Average predicted win probability", y = "Observed win rate",
-       title = "Neural Network Calibration: 2025") +
-  theme_minimal()
-print(p)
-
-ggsave("nn_elo_calibration.png", p, width = 6, height = 5, dpi = 300)
-```
-```{r}
-library(dplyr)
-
-metrics <- function(df) {
-  p <- pmin(pmax(df$wp, 1e-6), 1 - 1e-6)
-  data.frame(
-    plays    = nrow(df),
-    log_loss = -mean(df$win * log(p) + (1 - df$win) * log(1 - p)),
-    brier    = mean((df$wp - df$win)^2),
-    accuracy = mean((df$wp > 0.5) == df$win)
-  )
+  }))
 }
 
-results <- bind_rows(
-  cbind(down = "Overall", metrics(test)),
-  cbind(down = "1", metrics(filter(test, down == 1))),
-  cbind(down = "2", metrics(filter(test, down == 2))),
-  cbind(down = "3", metrics(filter(test, down == 3))),
-  cbind(down = "4", metrics(filter(test, down == 4)))
-)
+nn_cv <- expand.grid(size = c(3, 5), decay = c(0.01, 0.1))
+nn_cv$with_elo <- mapply(function(s, d) nn_cv_loss(nn_features, s, d),
+                         nn_cv$size, nn_cv$decay)
+nn_cv$no_elo <- mapply(function(s, d) nn_cv_loss(setdiff(nn_features, "elo_diff"), s, d),
+                       nn_cv$size, nn_cv$decay)
+nn_best <- slice_min(nn_cv, with_elo, n = 1, with_ties = FALSE)
 
-results %>% mutate(across(log_loss:accuracy, ~ round(.x, 4)))
+nn_fit <- fit_wp(nn_train, nn_features, nn_best$size, nn_best$decay, n_models = 5)
+nn_preds <- nn_test %>%
+  transmute(down, pos_team_win = win, .pred_1 = predict_wp(nn_fit, nn_test))
 
-write.csv(results, "nn_elo_results.csv", row.names = FALSE)
-```
-```{r}
-model   <- readRDS("cfb_wp_model_elo.rds")
-test$wp <- predict_wp(model, test)
-library(kableExtra)
-kable(print(results %>% mutate(across(log_loss:accuracy, ~ round(.x, 4)))))
-results %>%
-  mutate(across(log_loss:accuracy, ~ round(.x, 4))) %>%
-  kable(digits = 4, caption = "Final Model by Down (2025 Test Season)") %>%
-  kable_styling(full_width = FALSE)
+nn_summary <- function(d) {
+  summarise(d, plays = n(), log_loss = log_loss(pos_team_win, .pred_1),
+            brier = mean((.pred_1 - pos_team_win)^2),
+            accuracy = mean((.pred_1 > 0.5) == pos_team_win), .groups = "drop")
+}
+nn_results <- nn_summary(nn_preds)
+nn_by_down <- nn_summary(group_by(nn_preds, down))
 ```
 
-```{r}
-cv_preds <- do.call(rbind, lapply(1:5, function(k) {
-  m  <- fit_wp(filter(train, fold != k), size = 3, decay = 0.1, n_models = 2)
-  va <- filter(train, fold == k)
-  data.frame(down = va$down, win = va$win, wp = predict_wp(m, va))
-}))
+```{r helpers, include=FALSE}
+down_names <- c("Down", "Plays", "Log loss", "Brier score", "Accuracy")
 
-cv_by_down <- cv_preds %>%
-  group_by(down) %>%
-  summarise(cv_log_loss = log_loss(win, wp), .groups = "drop")
-cv_by_down
-log_loss(cv_preds$win, cv_preds$wp)   # overall, should be about 0.4082
-```
-
-```{r}
-#Data GAM
-gam_data <- wp1_data %>%
-  dplyr::select(
-    game_id, year, pos_team_win, pos_score_diff, game_secs_rem, down, distance, yards_to_goal, is_home, elo_diff
-  ) %>%
-  filter(
-    complete.cases(.), game_secs_rem > 0
-  ) %>%
-  mutate(
-    down = factor(down), pos_team_win = factor(pos_team_win, levels = c(0, 1))
-  )
-
-#Training data: 2023 and 2024
-gam_train <- gam_data %>%
-  filter(year <= 2024) %>%
-  dplyr::select(-year)
-
-# Testing data: 2025
-gam_test <- gam_data %>%
-  filter(year == 2025) %>%
-  dplyr::select(-year)
-```
-
-```{r}
-# Set up metrics, cross-validation, and model
-gam_metrics <- metric_set(mn_log_loss, brier_class, accuracy)
-
-set.seed(123)
-gam_folds <- group_vfold_cv(gam_train, group = game_id, v = 5)
-
-gam_spec <- logistic_reg() %>%
-  set_engine("glm") %>%
-  set_mode("classification")
-
-# Baseline recipe
-gam_base_rec <- recipe(
-  pos_team_win ~ pos_score_diff + game_secs_rem +
-    down + distance + yards_to_goal + is_home + elo_diff,
-  data = gam_train
-)
-
-# Compare different spline predictors
-gam_spline_recipes <- list(
-  "Baseline" = gam_base_rec,
-  "Score Spline" = gam_base_rec %>% step_ns(pos_score_diff, deg_free = 4),
-  "Time Spline" = gam_base_rec %>% step_ns(game_secs_rem, deg_free = 4),
-  "Yards Spline" = gam_base_rec %>% step_ns(yards_to_goal, deg_free = 4),
-  "Distance Spline" = gam_base_rec %>% step_ns(distance, deg_free = 4),
-  "ELO Spline" = gam_base_rec %>% step_ns(elo_diff, deg_free = 4),
-  "All Splines" = gam_base_rec %>%
-    step_ns(pos_score_diff, game_secs_rem, yards_to_goal,
-            distance, elo_diff, deg_free = 4)
-)
-
-# Cross-validation for each recipe
-gam_spline_results <- list()
-
-set.seed(123)
-for (i in names(gam_spline_recipes)) {
-  spline_wf <- workflow() %>%
-    add_model(gam_spec) %>%
-    add_recipe(gam_spline_recipes[[i]])
-
-  gam_spline_results[[i]] <- fit_resamples(
-    spline_wf, resamples = gam_folds, metrics = gam_metrics
-  ) %>%
-    collect_metrics() %>%
-    mutate(Model = i)
+show_tbl <- function(x, caption, col.names = colnames(x)) {
+  knitr::kable(x, digits = 4, col.names = col.names, caption = caption,
+               row.names = FALSE, position = "H")
 }
 
-# Combine model results
-gam_spline_comparison <- bind_rows(gam_spline_results) %>%
-  dplyr::select(Model, .metric, mean) %>%
-  pivot_wider(names_from = .metric, values_from = mean) %>%
-  rename(Log_Loss = mn_log_loss,
-         Brier_Score = brier_class,
-         Accuracy = accuracy) %>%
-  arrange(Log_Loss)
-```
-
-```{r}
-# Obtain baseline log loss
-baseline_loss <- gam_spline_comparison %>%
-  filter(Model == "Baseline") %>%
-  pull(Log_Loss)
-
-# Calculate percentage improvement over baseline
-gam_spline_comparison <- gam_spline_comparison %>%
-  mutate(
-    Improvement_Pct =
-      100 * (baseline_loss - Log_Loss) / baseline_loss
-  )
-```
-
-```{r}
-# Compare combinations of spline predictors
-gam_combination_recipes <- list(
-  "Score + Yards" = gam_base_rec %>%
-    step_ns(pos_score_diff, yards_to_goal, deg_free = 4),
-  "Score + Time" = gam_base_rec %>%
-    step_ns(pos_score_diff, game_secs_rem, deg_free = 4),
-  "Time + Yards" = gam_base_rec %>%
-    step_ns(game_secs_rem, yards_to_goal, deg_free = 4),
-  "Score + Time + Yards" = gam_base_rec %>%
-    step_ns(pos_score_diff, game_secs_rem, yards_to_goal, deg_free = 4),
-  "Score + Yards + Distance" = gam_base_rec %>%
-    step_ns(pos_score_diff, yards_to_goal, distance, deg_free = 4),
-  "Score + Yards + ELO" = gam_base_rec %>%
-    step_ns(pos_score_diff, yards_to_goal, elo_diff, deg_free = 4),
-  "Score + Time + Yards + Distance" = gam_base_rec %>%
-    step_ns(pos_score_diff, game_secs_rem, yards_to_goal,
-            distance, deg_free = 4)
-)
-
-# Cross-validation for each combination
-gam_combination_results <- list()
-
-set.seed(123)
-for (i in names(gam_combination_recipes)) {
-  combination_wf <- workflow() %>%
-    add_model(gam_spec) %>%
-    add_recipe(gam_combination_recipes[[i]])
-
-  gam_combination_results[[i]] <- fit_resamples(
-    combination_wf, resamples = gam_folds, metrics = gam_metrics
-  ) %>%
-    collect_metrics() %>%
-    mutate(Model = i)
+# Ten equal-width probability groups
+calibration_plot <- function(preds, title, colour = "#1f4e9c") {
+  preds %>%
+    mutate(y = as.numeric(as.character(pos_team_win)),
+           bin = cut(.pred_1, breaks = seq(0, 1, 0.1), include.lowest = TRUE)) %>%
+    group_by(bin) %>%
+    summarise(predicted = mean(.pred_1), observed = mean(y), .groups = "drop") %>%
+    ggplot(aes(predicted, observed)) +
+    geom_abline(linetype = "dashed", colour = "grey50") +
+    geom_line(colour = colour) +
+    geom_point(colour = colour, size = 3) +
+    coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+    labs(title = title, x = "Average predicted win probability", y = "Observed win rate") +
+    theme_minimal()
 }
-
-# Combine results
-gam_combination_comparison <- bind_rows(gam_combination_results) %>%
-  dplyr::select(Model, .metric, mean) %>%
-  pivot_wider(names_from = .metric, values_from = mean) %>%
-  rename(Log_Loss = mn_log_loss,
-         Brier_Score = brier_class,
-         Accuracy = accuracy) %>%
-  mutate(Improvement_Pct = 100 * (baseline_loss - Log_Loss) / baseline_loss) %>%
-  arrange(Log_Loss)
-
-# Compare individual and combined spline models
-gam_all_spline_comparison <- bind_rows(
-  gam_spline_comparison, gam_combination_comparison
-) %>%
-  arrange(Log_Loss)
 ```
----
-title: "College Football Win Probability - Logistic Regression"
-author: "Andreas Anastassiades"
-date: "2026-12-09"
-output:
-  pdf_document: default
-  html_document: default
-  word_document: default
----
-
-```{r prepare-logistic-data}
-# Data for logistic regression
-logistic_data <- wp1_data %>%
-  select(
-    game_id, year, pos_team_win, pos_score_diff, game_secs_rem, down, distance, yards_to_goal, is_home, elo_diff
-  ) %>%
-  filter(
-    complete.cases(.), game_secs_rem > 0
-  ) %>%
-  mutate(down = factor(down))
-
-# Use earlier seasons for training and 2025 for testing
-logistic_train <- logistic_data %>%
-  filter(year <= 2024)
-logistic_test <- logistic_data %>%
-  filter(year == 2025)
-
-# Check the sample sizes and outcomes
-nrow(logistic_train)
-nrow(logistic_test)
-
-table(logistic_train$pos_team_win)
-table(logistic_test$pos_team_win)
-```
-```{r}
-# Baseline model: score difference and time remaining
-logistic_basic <- glm(
-  pos_team_win ~ pos_score_diff + game_secs_rem, data = logistic_train, family = binomial
-)
-summary(logistic_basic)
-```
-```{r}
-# Expanded logistic regression
-logistic_full <- glm(
-  pos_team_win ~ pos_score_diff * game_secs_rem + down + distance + yards_to_goal + is_home + elo_diff, data = logistic_train, family = binomial
-)
-summary(logistic_full)
-```
-```{r logistic-cv, cache=TRUE, results='hide'}
-# Using same log-loss measure as Gavin
-log_loss <- function(actual, predicted) {
-  yardstick::mn_log_loss_vec(
-    truth = factor(actual, levels = c(0, 1)), estimate = 1 - predicted, event_level = "first"
-  )
-}
-
-# Five-fold cross-validation, keeping games together
-set.seed(123)
-
-logistic_folds <- rsample::group_vfold_cv(
-  logistic_train, group = game_id, v = 5
-)
-# Storing results for both logistic regression versions
-cv_results <- data.frame(
-  fold = 1:5, basic = NA_real_, expanded = NA_real_
-)
-for (i in 1:5) {
-  fold_train <- rsample::analysis(logistic_folds$splits[[i]])
-  fold_valid <- rsample::assessment(logistic_folds$splits[[i]])
-
-  # Fitting the basic model
-  basic_fit <- glm(
-    formula(logistic_basic), data = fold_train, family = binomial
-  )
-
-  # Fitting the expanded model
-  full_fit <- glm(
-    formula(logistic_full), data = fold_train, family = binomial
-  )
-  # Predict win probabilities for the held out games
-  basic_prob <- predict(
-    basic_fit, newdata = fold_valid, type = "response")
-
-  full_prob <- predict(
-    full_fit, newdata = fold_valid, type = "response"
-  )
-  # Calculating log loss
-  cv_results$basic[i] <- log_loss(
-    fold_valid$pos_team_win, basic_prob
-  )
-
-  cv_results$expanded[i] <- log_loss(
-    fold_valid$pos_team_win, full_prob
-  )
-}
-
-# Showing each fold's results
-cv_results
-
-# Average log loss: lower is better
-colMeans(cv_results[, c("basic", "expanded")])
-
-saveRDS(cv_results, "logistic_cv_results.rds")
-```
-```{r}
-cv_table <- data.frame(
-  Fold = c(as.character(cv_results$fold), "Average"),
-  Basic = c(cv_results$basic, mean(cv_results$basic)),
-  Expanded = c(cv_results$expanded, mean(cv_results$expanded))
-)
-
-knitr::kable(
-  cv_table,
-  digits = 4,
-  col.names = c("Fold", "Basic log loss", "Expanded log loss"),
-  caption = "Five-fold cross-validation results for logistic regression"
-)
-```
-```{r}
-# Predict win probabilities on the 2025 test data
-logistic_test_prob <- predict(
-  logistic_full, newdata = logistic_test, type = "response"
-)
-# Evaluate probability predictions and classification accuracy
-logistic_test_results <- data.frame(
-  log_loss = log_loss(
-    logistic_test$pos_team_win, logistic_test_prob
-  ),
-  brier_score = mean(
-    (logistic_test_prob - logistic_test$pos_team_win)^2
-  ),
-  accuracy = mean(
-    (logistic_test_prob >= 0.5) == logistic_test$pos_team_win
-  )
-)
-knitr::kable(
-  logistic_test_results,
-  digits = 4, 
-  col.names = c("Log loss", "Brier score", "Accuracy"),
-  caption = "Expanded logistic regression test results"
-)
-```
-```{r logistic-calibration, echo=FALSE, fig.width=6, fig.height=5, fig.cap="Calibration of logistic regression predictions on the 2025 test season."}
-# Store our test predictions
-logistic_evaluation <- logistic_test %>%
-  mutate(predicted_prob = logistic_test_prob)
-# Calibration: compare predicted probabilities with actual win rates
-calibration <- logistic_evaluation %>%
-  mutate(
-    probability_group = cut(
-      predicted_prob, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE
-    )
-  ) %>%
-  group_by(probability_group) %>%
-  summarise(
-    mean_prediction = mean(predicted_prob), actual_win_rate = mean(pos_team_win), n = n(), .groups = "drop"
-  )
-
-ggplot(calibration, aes(mean_prediction, actual_win_rate)) + geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
-  geom_line(color = "blue") +
-  geom_point(color = "blue", size = 3) +
-  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
-  labs(
-    title = "Logistic Regression Calibration: 2025", x = "Average predicted win probability", y = "Observed win rate"
-  ) +
-  theme_minimal()
-
-# Evaluating performance separately for each down
-logistic_by_down <- logistic_evaluation %>%
-  group_by(down) %>%
-  summarise(
-    plays = n(), log_loss = log_loss(pos_team_win, predicted_prob), brier_score = mean((predicted_prob - pos_team_win)^2), accuracy = mean((predicted_prob >= 0.5) == pos_team_win), .groups = "drop"
-  )
-knitr::kable(
-  logistic_by_down %>%
-    mutate(accuracy = paste0(round(100 * accuracy, 2), "%")),
-  digits = 4,
-  col.names = c("Down", "Plays", "Log loss", "Brier score", "Accuracy"),
-  caption = "Logistic regression performance by down on the 2025 test season."
-)
-```
-```{r}
-cv_plot_data <- tidyr::pivot_longer(
-  cv_results,
-  cols = c(basic, expanded),
-  names_to = "model",
-  values_to = "log_loss"
-)
-
-ggplot(cv_plot_data, aes(fold, log_loss, color = model)) +
-  geom_line(linewidth = 1) +
-  geom_point(size = 3) +
-  scale_x_continuous(breaks = 1:5) +
-  scale_color_manual(
-    values = c(basic = "#D55E00", expanded = "#0072B2"),
-    labels = c(basic = "Basic", expanded = "Expanded")
-  ) +
-  labs(title = "Logistic Regression: Cross_Validation Performance",
-       subtitle = "Games kept together within folds; lower log loss is better",
-       x = "Validation fold",
-       y = "Log Loss",
-       color = "Model") +
-  theme_minimal(base_size = 12)
-```
-```{r}
-ggplot(logistic_by_down, aes(x = down, y = log_loss)) +
-  geom_point(size = 4, color = "#0072B2") +
-  geom_text(
-    aes(label = sprintf("%.4f", log_loss)),
-    vjust = -1, size = 4) +
-  coord_cartesian(ylim = c(0.38, 0.40)) +
-  labs(
-    title = "2025 Test Performance by Down",
-    subtitle = "Lower log loss is better; vertical axis is zoomed",
-    x = "Down",
-    y = "Log Loss"
-  ) +
-  theme_minimal(base_size = 12)
-```
-
-
-
-
-Topic: Using the cfbfastR data set which contains play-by-play college football games, which statistical models perform best when predicting a teams in game winning probability, and does performance of these models differ by down?
 
 # Motivation
 
@@ -798,8 +494,6 @@ This project will compare logistic regression, GAM, XGBoost, and neural network 
 # Methodology
 
 I used a neural network to estimate the probability that the team in possession of the ball goes on to win the game. The analysis used FBS vs. FBS play-by-play data from the 2023– 2025 seasons, with 2023–2024 for training and 2025 held out for testing. I kept plays on first through fourth down and removed plays with missing values, including missing pregame Elo. The predictors were score differential, a score differential by time term, time remaining, down, distance to a first down, yards to goal, pregame Elo difference, home or away status, and the timeouts remaining for the offense and defense. I standardized all predictors using the training data so that predictors with large values, such as seconds remaining, would not dominate the fit.
-
-I used a neural network to estimate the probability that the team in possession of the ball goes on to win the game. The analysis used FBS vs. FBS play-by-play data from the 2023– 2025 seasons, with 2023–2024 for training and 2025 held out for testing. I kept plays on first through fourth down and removed plays with missing values, including missing pregame Elo. The predictors were score differential, a score differential by time term, time remaining, down, distance to a first down, yards to goal, pregame Elo difference, home or away status, and the timeouts remaining for the offense and defense. 
 
 I fit a single-hidden-layer neural network using the nnet package in R. The network passes the predictors through a hidden layer of logistic units and outputs a win probability, and it was fit by minimizing log loss with up to 300 iterations. Because a neural network can overfit, and because random starting weights make each fit slightly different, I limited its flexibility with a small hidden layer and a weight decay penalty, and averaged the predictions of several networks.
 
@@ -831,7 +525,7 @@ The XGBoost model, like the other models, was used to predict whether the team i
 
 In the training step, we compared 6 different feature sets. The simple model, or sometimes called baseline, used down, score differential, and time remaining as its predictors. The full model added yards to goal, offensive and defensive timeouts remaining, distance to first down, an indicator of whether the team in possession receives the second half kickoff, pregame elo difference, and an indicator of whether the team in possession is the home team. The remaining predictor sets consisted of the full model, while holding out a single different predictor for each of the sets. The first held out elo differential, the second held out timeouts, the third held out the indicator of whether the team in possession was the home team, and lastly the fourth held out the indicator of whether the team in possession received the second half kickoff. Doing this allowed us to compare each of these sets, to see which of these held out predictors contributed the most to the performance of the model. Each of these 6 predictor sets was tuned on the training set, using 5-fold cross validation grouped by game. We tuned the number of trees (100, 250, 500), the depth of the trees (5, 7), and the minimum node size (10, 30). The parameter learning rate was fixed at 0.1 and the subsample proportion was set at 0.8. These parameter values were acquired through research. For each of the 6 predictor sets, the parameter combination that resulted in the lowest cross validation mean log-loss was kept, and the predictor set that had the lowest overall cross validation mean log-loss was chosen for our final XGBoost model.
 
-The final model was then fitted on the entire training set (2023 through 2024 seasons) and evaluated on the 2025 held out season. To evaluate the performance and to compare across the models, we used the same three statistics: accuracy at a 0.5 threshold, brier score, and mean log-loss. Furthering our analysis, we grouped by downs to see if the predictive performance stayed consistent across all downs, as well as building a calibration plot to determine if our model systematically overestimates or underestimates predicted win probability. The calibration plot was designed through sorting the 2025 season test plays by their predicted win probability into 10 bins with the same number of plays in each. In each bin, we calculated the average predicted win probability and the observed win rate, which represents the proportion of plays where the team with possession of the ball went on to win the game. We plotted each of the bins with observed win rate on the y axis and predicted win probability on the x-axis. In the plot we drew a 45-degree line which represents a perfectly calibrated model. A well calibrated model has its points close to the 45-degree line. Points that are above the line show the model overestimated win probability in that given range (bin), while points below the line show our model underestimated win probability in that given range. Finally, we compared the XGBoost model’s performance with the other models: logistic regression, GAM, and neural network. The model that had the best performance was fit on 2023 through 2025 seasons. This “best” model predicted play-by-play win probability on the 2025 Texas vs. Texas A&M game and was plotted to compare with ESPN’s win probability plot from the same game.
+The final model was then fitted on the entire training set (2023 through 2024 seasons) and evaluated on the 2025 held out season. To evaluate the performance and to compare across the models, we used the same three statistics: accuracy at a 0.5 threshold, brier score, and mean log-loss. Furthering our analysis, we grouped by downs to see if the predictive performance stayed consistent across all downs, as well as building a calibration plot to determine if our model systematically overestimates or underestimates predicted win probability. The calibration plot was designed through sorting the 2025 season test plays by their predicted win probability into 10 bins with the same number of plays in each. In each bin, we calculated the average predicted win probability and the observed win rate, which represents the proportion of plays where the team with possession of the ball went on to win the game. We plotted each of the bins with observed win rate on the y axis and predicted win probability on the x-axis. In the plot we drew a 45-degree line which represents a perfectly calibrated model. A well calibrated model has its points close to the 45-degree line. Points that are above the line show the model underestimated win probability in that given range (bin), while points below the line show our model overestimated win probability in that given range. Finally, we compared the XGBoost model’s performance with the other models: logistic regression, GAM, and neural network. The model that had the best performance was fit on 2023 through 2025 seasons. This “best” model predicted play-by-play win probability on the 2025 Texas vs. Texas A&M game and was plotted to compare with ESPN’s win probability plot from the same game.
 
 # Results
 
@@ -841,75 +535,22 @@ In the first stage of figuring out which model to use, I wanted to see if adding
 
 Once I narrowed down the spline predictors, I tweaked the degrees of freedom for each one to see how much flexibility would work best. The score difference seemed to shine with three degrees of freedom, while yards to goal and distance to a first down needed a bit more room to breathe, doing better with nine and ten degrees of freedom, respectively. Still, the differences in log loss among the various options were pretty minor, which meant that the model didn't seem to be overly affected by how flexible I made each predictor.
 
-```{r}
-# Recipe with tunable degrees of freedom
-gam_df_rec <- gam_base_rec %>%
-  step_ns(pos_score_diff, deg_free = tune("score_df")) %>%
-  step_ns(yards_to_goal, deg_free = tune("yards_df")) %>%
-  step_ns(distance, deg_free = tune("distance_df"))
-
-gam_df_wf <- workflow() %>%
-  add_recipe(gam_df_rec) %>%
-  add_model(gam_spec)
-
-# Tune each predictor individually, holding the others at 4
-df_values <- 2:10
-
-gam_df_grid <- bind_rows(
-  tibble(score_df = df_values, yards_df = 4, distance_df = 4),
-  tibble(score_df = 4, yards_df = df_values, distance_df = 4),
-  tibble(score_df = 4, yards_df = 4, distance_df = df_values)
+```{r gam-df-plot, fig.height=3.5}
+bind_rows(
+  gam_single %>% filter(yards_df == 4, distance_df == 4) %>%
+    mutate(DF = score_df, Predictor = "Score Difference"),
+  gam_single %>% filter(score_df == 4, distance_df == 4) %>%
+    mutate(DF = yards_df, Predictor = "Yards to Goal"),
+  gam_single %>% filter(score_df == 4, yards_df == 4) %>%
+    mutate(DF = distance_df, Predictor = "Distance to First Down")
 ) %>%
-  distinct()
-
-set.seed(123)
-gam_df_tune <- tune_grid(
-  gam_df_wf, resamples = gam_folds,
-  grid = gam_df_grid, metrics = gam_metrics
-)
-
-# Collect tuning results
-gam_df_results <- collect_metrics(gam_df_tune) %>%
-  dplyr::select(score_df, yards_df, distance_df, .metric, mean) %>%
-  pivot_wider(names_from = .metric, values_from = mean) %>%
-  rename(Log_Loss = mn_log_loss,
-         Brier_Score = brier_class,
-         Accuracy = accuracy) %>%
-  arrange(Log_Loss)
-
-# Separate results by predictor
-score_df_results <- gam_df_results %>%
-  filter(yards_df == 4, distance_df == 4) %>%
-  dplyr::select(score_df, Log_Loss, Brier_Score, Accuracy)
-
-yards_df_results <- gam_df_results %>%
-  filter(score_df == 4, distance_df == 4) %>%
-  dplyr::select(yards_df, Log_Loss, Brier_Score, Accuracy)
-
-distance_df_results <- gam_df_results %>%
-  filter(score_df == 4, yards_df == 4) %>%
-  dplyr::select(distance_df, Log_Loss, Brier_Score, Accuracy)
-
-# Combine results for plotting
-gam_df_plot_data <- bind_rows(
-  score_df_results %>% rename(DF = score_df) %>%
-    mutate(Predictor = "Score Difference"),
-  yards_df_results %>% rename(DF = yards_df) %>%
-    mutate(Predictor = "Yards to Goal"),
-  distance_df_results %>% rename(DF = distance_df) %>%
-    mutate(Predictor = "Distance to First Down")
-)
-
-# Plot degrees of freedom against log loss
-ggplot(gam_df_plot_data, aes(x = DF, y = Log_Loss, color = Predictor)) +
+  ggplot(aes(DF, Log_Loss, colour = Predictor)) +
   geom_line(linewidth = 1) +
   geom_point(size = 2.5) +
   facet_wrap(~ Predictor, scales = "free_y") +
   scale_x_continuous(breaks = 2:10) +
-  labs(title = "GAM Natural Spline Tuning",
-       subtitle = "Five-Fold Grouped Cross-Validation",
-       x = "Degrees of Freedom",
-       y = "Mean Log Loss") +
+  labs(title = "GAM Natural Spline Tuning", subtitle = "Five-Fold Grouped Cross-Validation",
+       x = "Degrees of Freedom", y = "Mean Log Loss") +
   theme_minimal() +
   theme(legend.position = "none")
 ```
@@ -922,186 +563,31 @@ The table shows that the final GAM really outperformed everything else when we l
 
 We trained the final GAM using all 268,880 observations from the 2023 and 2024 seasons and then put it to the test with 138,367 observations from the 2025 season. The results were pretty solid, with a test log loss of 0.3902, a Brier score of 0.1278, and an accuracy rate of 81.33% when we used a classification threshold of 0.5.
 
-```{r}
-# Joint tuning grid
-gam_joint_grid <- crossing(
-  score_df = c(3, 4),
-  yards_df = c(4, 7, 9),
-  distance_df = c(1, 3, 4, 9, 10)
-)
-
-# Five-fold grouped cross-validation
-set.seed(123)
-gam_joint_tune <- tune_grid(
-  gam_df_wf, resamples = gam_folds,
-  grid = gam_joint_grid, metrics = gam_metrics
-)
-
-# Collect joint tuning results
-gam_joint_results <- collect_metrics(gam_joint_tune) %>%
-  dplyr::select(score_df, yards_df, distance_df, .metric, mean) %>%
-  pivot_wider(names_from = .metric, values_from = mean) %>%
-  rename(Log_Loss = mn_log_loss,
-         Brier_Score = brier_class,
-         Accuracy = accuracy) %>%
-  mutate(Improvement_Pct = 100 * (baseline_loss - Log_Loss) / baseline_loss) %>%
-  arrange(Log_Loss)
-
-# Select best tuning parameters
-gam_joint_best <- select_best(gam_joint_tune, metric = "mn_log_loss")
-
-# Compare linear distance against spline distance
-gam_distance_comparison <- gam_joint_results %>%
-  mutate(Model = if_else(distance_df == 1,
-                         "Linear Distance", "Spline Distance")) %>%
-  group_by(Model) %>%
-  slice_min(Log_Loss, n = 1, with_ties = FALSE) %>%
-  ungroup() %>%
-  dplyr::select(Model, score_df, yards_df, distance_df,
-                Log_Loss, Brier_Score, Accuracy) %>%
-  arrange(Log_Loss)
-
-# Function to create GAM workflows with interactions
-make_gam_interaction <- function(interaction = NULL) {
-  rec <- recipe(pos_team_win ~ ., data = gam_train) %>%
-    step_rm(game_id) %>%
-    step_dummy(all_nominal_predictors())
-
-  if (!is.null(interaction)) {
-    rec <- rec %>% step_interact(terms = interaction)
-  }
-
-  rec <- rec %>%
-    step_ns(pos_score_diff, deg_free = 3) %>%
-    step_ns(yards_to_goal, deg_free = 9) %>%
-    step_ns(distance, deg_free = 10)
-
-  workflow() %>%
-    add_recipe(rec) %>%
-    add_model(gam_spec)
-}
-
-# Compare different interaction terms
-gam_interaction_models <- list(
-  "No Interaction" = make_gam_interaction(),
-  "Score x Time" = make_gam_interaction(~ pos_score_diff:game_secs_rem),
-  "Down x Distance" = make_gam_interaction(~ starts_with("down_"):distance),
-  "Score x Yards" = make_gam_interaction(~ pos_score_diff:yards_to_goal),
-  "Yards x Time" = make_gam_interaction(~ yards_to_goal:game_secs_rem)
-)
-
-# Five-fold grouped cross-validation
-set.seed(123)
-gam_interaction_cv <- map(
-  gam_interaction_models,
-  function(wf) {
-    fit_resamples(wf, resamples = gam_folds, metrics = gam_metrics)
-  }
-)
-
-# Collect interaction results
-gam_interaction_results <- imap_dfr(
-  gam_interaction_cv,
-  function(result, model_name) {
-    collect_metrics(result) %>% mutate(Model = model_name)
-  }
+```{r gam-table}
+bind_rows(
+  gam_screen %>% filter(Model == "Baseline") %>% mutate(Model = "Linear baseline"),
+  gam_screen %>% filter(Model == "Score + Yards + Distance") %>% mutate(Model = "Selected splines"),
+  gam_best %>% mutate(Model = "Tuned splines"),
+  gam_inter %>% filter(Model == "Score x Time") %>% mutate(Model = "Final GAM with interaction")
 ) %>%
-  dplyr::select(Model, .metric, mean) %>%
-  pivot_wider(names_from = .metric, values_from = mean) %>%
-  rename(Log_Loss = mn_log_loss,
-         Brier_Score = brier_class,
-         Accuracy = accuracy) %>%
-  arrange(Log_Loss)
-
-# Calculate improvement over the model without an interaction
-no_interaction_loss <- gam_interaction_results %>%
-  filter(Model == "No Interaction") %>%
-  pull(Log_Loss)
-
-gam_interaction_results <- gam_interaction_results %>%
-  mutate(Improvement_Pct = 100 * (no_interaction_loss - Log_Loss) /
-           no_interaction_loss)
-
-# Fit final GAM using the 2023-2024 training data
-gam_final_wf <- gam_interaction_models[["Score x Time"]]
-gam_final_fit <- gam_final_wf %>% fit(data = gam_train)
-
-# Generate predictions on the 2025 test data
-gam_final_preds <- gam_test %>%
-  bind_cols(
-    predict(gam_final_fit, new_data = gam_test, type = "prob"),
-    predict(gam_final_fit, new_data = gam_test, type = "class")
-  )
-
-# Calculate final test metrics
-gam_final_results <- data.frame(
-  Model = "Final GAM",
-  Log_Loss = mn_log_loss(gam_final_preds, truth = pos_team_win,
-                         .pred_0, event_level = "first")$.estimate,
-  Brier_Score = mean((gam_final_preds$.pred_1 -
-                       as.numeric(as.character(gam_final_preds$pos_team_win)))^2),
-  Accuracy = accuracy(gam_final_preds, truth = pos_team_win,
-                      estimate = .pred_class)$.estimate
-)
-
-gam_final_results
-
-# Extract final cross-validation results
-gam_final_cv_results <- gam_interaction_results %>%
-  filter(Model == "Score x Time") %>%
-  mutate(Model = "Cross-Validation") %>%
-  dplyr::select(Model, Log_Loss, Brier_Score, Accuracy)
+  select(Model, Log_Loss, Brier_Score, Accuracy) %>%
+  show_tbl("GAM cross-validation results", c("Model", "Log loss", "Brier score", "Accuracy"))
 ```
 
 The test log loss came out a bit lower than the average cross-validation log loss of 0.3937, which is a good sign! It indicates that the model managed to perform well with games from a later season and didn’t really show signs of overfitting. With an accuracy of 81.33%, this means the model was able to correctly predict when the team with the ball would win in a pretty impressive number of individual play situations, rather than just guessing the winner before the game started.
 
 To see if the model performed differently based on which down it was, I took a closer look at the log loss, Brier score, and accuracy for each of the four downs during the 2025 test season. Overall, the results were pretty consistent, with log loss between 0.3862 and 0.3918 and accuracy from 81.24% to 81.76%.
 
-```{r}
-gam_final_evaluation <- gam_final_preds %>%
-  mutate(predicted_prob = .pred_1, actual_win = as.numeric(as.character(pos_team_win)))
-
-# Evaluate performance by down
-gam_final_by_down <- gam_final_evaluation %>%
-  group_by(down) %>%
-  summarise(
-    plays = n(), log_loss = yardstick::mn_log_loss_vec(
-      factor(actual_win, levels = c(0, 1)), 1 - predicted_prob, event_level = "first"),
-    brier_score = mean((predicted_prob - actual_win)^2), accuracy = mean((predicted_prob >= 0.5) == actual_win),
-    .groups = "drop"
-  )
-
-gam_final_by_down
+```{r gam-down-table}
+show_tbl(gam_by_down, "GAM performance by down (2025)", down_names)
 ```
 
 When looking at the performance of different downs, fourth down stood out as the best across all three evaluation metrics we checked. Third down, on the other hand, had the highest log loss and Brier score, which isn't great. But honestly, the differences between the downs weren't that huge. One thing to keep in mind is that there were a lot fewer fourth down situations to analyze, so they might reflect a different set of game circumstances. For instance, teams on fourth down are usually in pretty critical moments, making the outcomes a bit easier to predict. Overall, though, it seems like the GAM did a solid job of keeping its predictive performance consistent across all four downs.
 
 We also took a look at the calibration plot to see how well the predicted win probabilities aligned with the actual win rates during the 2025 test season. If the model were perfectly calibrated, all the dots would line up perfectly with the 45-degree reference line, which means that the average predicted probability matches up with what actually happened in terms of wins.
 
-```{r}
-# Group predicted probabilities into 10 bins
-gam_final_calibration <- gam_final_evaluation %>%
-  mutate(probability_group = cut(predicted_prob,
-                                 breaks = seq(0, 1, by = 0.1),
-                                 include.lowest = TRUE)) %>%
-  group_by(probability_group) %>%
-  summarise(
-    mean_prediction = mean(predicted_prob),
-    actual_win_rate = mean(actual_win),
-    n = n(),
-    .groups = "drop"
-  )
-
-# Calibration plot
-ggplot(gam_final_calibration, aes(x = mean_prediction, y = actual_win_rate)) +
-  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
-  geom_line(color = "darkgreen") +
-  geom_point(color = "darkgreen", size = 3) +
-  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
-  labs(title = "Final GAM Calibration: 2025",
-       x = "Average Predicted Win Probability",
-       y = "Observed Win Rate") +
-  theme_minimal()
+```{r gam-calibration}
+calibration_plot(gam_preds, "Final GAM Calibration: 2025", "darkgreen")
 ```
 
 The calibration plot shows that the GAM's predicted win probabilities generally matched the observed win rates, with all ten probability groups falling close to the reference line. The largest noticeable deviation occurred in the 20–30% predicted probability group, where the average predicted win probability was approximately 24.9%, compared to an observed win rate of 27.5%. The model also slightly overestimated win probability in the 80–90% group. However, none of the probability groups differed from their observed win rates by more than three percentage points. Overall, there was no clear pattern of consistent overestimation or underestimation, suggesting that the GAM produced reasonably well-calibrated win probabilities.
@@ -1110,7 +596,7 @@ The calibration plot shows that the GAM's predicted win probabilities generally 
 
 The four tuning combinations performed very similarly. The best was 3 hidden units with a weight decay of 0.1, which had a mean cross-validation log loss of 0.4082. The spread across all four combinations was only 0.0019. Decay 0.1 did slightly better than 0.01 at both network sizes, but tuning clearly made little difference. Removing pregame Elo raised the best cross-validation log loss from 0.4082 to 0.4226, about 3.5% worse, so Elo was an important predictor.
 
-```{r}
+```{r nn-cv-table}
 show_tbl(nn_cv, "Neural network tuning", c("Hidden units", "Decay", "CV log loss (with Elo)", "CV log loss (no Elo)"))
 ```
 
@@ -1118,7 +604,7 @@ I fit the final model, averaging 5 networks, on all 242,639 plays from 2023–20
 
 Performance was consistent across downs. Log loss ranged from 0.3906 on fourth down to 0.3950 on first down, and accuracy ranged from 80.78% to 81.28%. Fourth down had the best log loss, Brier score, and accuracy, and first down the worst. Fourth down also had the fewest plays (13,580) and first down the most (56,140), so the differences are small and may reflect differences in the game situations on each down.
 
-```{r}
+```{r nn-down-table}
 show_tbl(bind_rows(mutate(nn_by_down, down = as.character(down)),
                    mutate(nn_results, down = "Overall")),
          "Neural network performance by down", down_names)
@@ -1126,7 +612,7 @@ show_tbl(bind_rows(mutate(nn_by_down, down = as.character(down)),
 
 The calibration plot shows that the predicted win probabilities closely matched the observed win rates across all ten probability groups, with points following the diagonal line and no consistent overestimation or underestimation.
 
-```{r}
+```{r nn-calibration}
 calibration_plot(nn_preds, "Neural Network Calibration: 2025")
 ```
 
@@ -1134,132 +620,56 @@ calibration_plot(nn_preds, "Neural Network Calibration: 2025")
 
 The expanded logistic regression performed better than the basic model in all five cross-validation folds. Average validation log loss decreased from 0.4475 to 0.3945, an improvement of approximately 11.9%. Based on these results, we selected the expanded model for testing on the 2025 season.
 
-```{r}
-cv_table <- data.frame(
-  Fold = c(as.character(cv_results$fold), "Average"),
-  Basic = c(cv_results$basic, mean(cv_results$basic)),
-  Expanded = c(cv_results$expanded, mean(cv_results$expanded))
-)
-
-knitr::kable(
-  cv_table,
-  digits = 4,
-  col.names = c("Fold", "Basic log loss", "Expanded log loss"),
-  caption = "Five-fold cross-validation results for logistic regression"
-)
+```{r lr-cv-table}
+bind_rows(mutate(lr_cv, fold = as.character(fold)),
+          data.frame(fold = "Average", basic = mean(lr_cv$basic),
+                     expanded = mean(lr_cv$expanded))) %>%
+  show_tbl("Five-fold cross-validation results for logistic regression",
+           c("Fold", "Basic log loss", "Expanded log loss"))
 ```
 
-```{r}
-cv_plot_data <- tidyr::pivot_longer(
-  cv_results,
-  cols = c(basic, expanded),
-  names_to = "model",
-  values_to = "log_loss"
-)
-
-ggplot(cv_plot_data, aes(fold, log_loss, color = model)) +
+```{r lr-cv-plot, fig.height=3.5}
+lr_cv %>%
+  pivot_longer(c(basic, expanded), names_to = "model", values_to = "log_loss") %>%
+  ggplot(aes(fold, log_loss, colour = model)) +
   geom_line(linewidth = 1) +
   geom_point(size = 3) +
-  scale_x_continuous(breaks = 1:5) +
-  scale_color_manual(
-    values = c(basic = "#D55E00", expanded = "#0072B2"),
-    labels = c(basic = "Basic", expanded = "Expanded")
-  ) +
-  labs(title = "Logistic Regression: Cross_Validation Performance",
-       subtitle = "Games kept together within folds; lower log loss is better",
-       x = "Validation fold",
-       y = "Log Loss",
-       color = "Model") +
-  theme_minimal(base_size = 12)
+  scale_colour_manual(values = c(basic = "#D55E00", expanded = "#0072B2"),
+                      labels = c(basic = "Basic", expanded = "Expanded")) +
+  labs(title = "Logistic Regression: Cross-Validation Performance",
+       x = "Validation fold", y = "Log loss", colour = "Model") +
+  theme_minimal()
 ```
 
 The selected model achieved a test log loss of 0.3895, a Brier score of 0.1277, and accuracy of 81.36% using a 0.5 threshold. This accuracy represents predictions across individual play situations, rather than predictions made before each game. The test log loss was close to the cross-validation result, suggesting consistent predictive performance on the held-out season.
 
-```{r}
-# Predict win probabilities on the 2025 test data
-logistic_test_prob <- predict(
-  logistic_full, newdata = logistic_test, type = "response"
-)
-# Evaluate probability predictions and classification accuracy
-logistic_test_results <- data.frame(
-  log_loss = log_loss(
-    logistic_test$pos_team_win, logistic_test_prob
-  ),
-  brier_score = mean(
-    (logistic_test_prob - logistic_test$pos_team_win)^2
-  ),
-  accuracy = mean(
-    (logistic_test_prob >= 0.5) == logistic_test$pos_team_win
-  )
-)
-knitr::kable(
-  logistic_test_results,
-  digits = 4, 
-  col.names = c("Log loss", "Brier score", "Accuracy"),
-  caption = "Expanded logistic regression test results"
-)
+```{r lr-test-table}
+show_tbl(select(lr_results, log_loss, brier, accuracy),
+         "Expanded logistic regression test results",
+         c("Log loss", "Brier score", "Accuracy"))
 ```
 
 The calibration plot showed that average predicted win probabilities generally matched observed win rates across probability groups. Although some deviations were present, the points followed the diagonal reference line reasonably closely.
 
-```{r}
-# Store our test predictions
-logistic_evaluation <- logistic_test %>%
-  mutate(predicted_prob = logistic_test_prob)
-# Calibration: compare predicted probabilities with actual win rates
-calibration <- logistic_evaluation %>%
-  mutate(
-    probability_group = cut(
-      predicted_prob, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE
-    )
-  ) %>%
-  group_by(probability_group) %>%
-  summarise(
-    mean_prediction = mean(predicted_prob), actual_win_rate = mean(pos_team_win), n = n(), .groups = "drop"
-  )
-
-ggplot(calibration, aes(mean_prediction, actual_win_rate)) + geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "gray") +
-  geom_line(color = "blue") +
-  geom_point(color = "blue", size = 3) +
-  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
-  labs(
-    title = "Logistic Regression Calibration: 2025", x = "Average predicted win probability", y = "Observed win rate"
-  ) +
-  theme_minimal()
+```{r lr-calibration}
+calibration_plot(lr_preds, "Logistic Regression Calibration: 2025", "#0072B2")
 ```
 
 Performance was similar across all four downs. Log loss was 0.3895 for first down, 0.3898 for second down, 0.3909 for third down, and 0.3859 for fourth down. Accuracy ranged from 81.25% to 81.67%. Fourth down had the lowest log loss, but the differences were small and may reflect differences in the game situations represented on each down.
 
-```{r}
-# Evaluating performance separately for each down
-logistic_by_down <- logistic_evaluation %>%
-  group_by(down) %>%
-  summarise(
-    plays = n(), log_loss = log_loss(pos_team_win, predicted_prob), brier_score = mean((predicted_prob - pos_team_win)^2), accuracy = mean((predicted_prob >= 0.5) == pos_team_win), .groups = "drop"
-  )
-knitr::kable(
-  logistic_by_down %>%
-    mutate(accuracy = paste0(round(100 * accuracy, 2), "%")),
-  digits = 4,
-  col.names = c("Down", "Plays", "Log loss", "Brier score", "Accuracy"),
-  caption = "Logistic regression performance by down on the 2025 test season."
-)
+```{r lr-down-table}
+show_tbl(lr_by_down, "Logistic regression performance by down (2025)", down_names)
 ```
 
-```{r}
-ggplot(logistic_by_down, aes(x = down, y = log_loss)) +
-  geom_point(size = 4, color = "#0072B2") +
-  geom_text(
-    aes(label = sprintf("%.4f", log_loss)),
-    vjust = -1, size = 4) +
-  coord_cartesian(ylim = c(0.38, 0.40)) +
-  labs(
-    title = "2025 Test Performance by Down",
-    subtitle = "Lower log loss is better; vertical axis is zoomed",
-    x = "Down",
-    y = "Log Loss"
-  ) +
-  theme_minimal(base_size = 12)
+```{r lr-down-plot, fig.height=3.5}
+ggplot(lr_by_down, aes(down, log_loss)) +
+  geom_point(size = 4, colour = "#0072B2") +
+  geom_text(aes(label = sprintf("%.4f", log_loss)), vjust = -1) +
+  scale_y_continuous(expand = expansion(mult = 0.2)) +
+  labs(title = "2025 Test Performance by Down",
+       subtitle = "Lower log loss is better; vertical axis is zoomed",
+       x = "Down", y = "Log loss") +
+  theme_minimal()
 ```
 
 ## XGBoost (Gavin)
@@ -1269,60 +679,23 @@ This section reports the findings from the XGBoost model. It is separated in fou
 Model Selection: The table shows the chosen parameters for each of the six predictor sets
 
 
-```{r}
-CV_results <- bind_rows(
-  simple, full, no_elo, no_tm, no_home, no_rec
-)
-
-CV_results %>%
-  arrange(mean) %>%
+```{r xgb-cv-table}
+xgb_cv %>%
   select(model, trees, min_n, tree_depth, mean, std_err) %>%
-  kable(digits = 4, caption = "XGBoost Best Tuning Parameters and 5-Fold CV Log-loss By Predictor Set",
-        col.names = c("Predictor Set", "Trees", "Minimum Node Size", "Tree Depth", "CV Log-loss", "Standard Error"))
+  show_tbl("XGBoost best tuning parameters and 5-fold CV log loss by predictor set",
+           c("Predictor set", "Trees", "Minimum node size", "Tree depth", "CV log loss", "Standard error"))
 ```
 
 
-The model that had the lowest cross validation mean log-loss was the predictor set that used the full model, but excluded the predictor that was an indicator of whether the team in possession of the ball received the ball at the start of the second half. Therefore, this predictor set was used as the final model and was evaluated on the held out 2025 season. However, the top three predictor sets had a cross validation mean log-loss within 0.0011 of each other, which is lower than each of their respected standard errors. This means either one of these three models could have finished first or last. This tells us that removing the second half kickoff indicator or removing timeout variables made little to no difference to the model’s predictions. Removing the predictor indicating whether the team in possession of the ball was the home team, increased the cross validation mean log-loss slightly to 0.4017. Removing pregame elo difference had the largest effect, as the full model had a cross validation mean log loss of 0.3996, and the predictor set without the home indicator had a cross validation mean log loss of 0.436. This tells us that elo difference is an extremely important predictor when estimating the team in possession of the ball’s win probability. The simple model performed the worst, with a cross validation mean log loss of 0.4417031. Each one of the predictor sets selected the same tuning parameters: 100 trees, minimum node size of 30, and a maximum depth of 5. These values were either the highest or lowest value in the range tuned on, so they may not be the optimal values for the parameters.
+The model that had the lowest cross validation mean log-loss was the predictor set that used the full model, but excluded the predictor that was an indicator of whether the team in possession of the ball received the ball at the start of the second half. Therefore, this predictor set was used as the final model and was evaluated on the held out 2025 season. However, the top three predictor sets had a cross validation mean log-loss within 0.0011 of each other, which is lower than each of their respected standard errors. This means either one of these three models could have finished first or last. This tells us that removing the second half kickoff indicator or removing timeout variables made little to no difference to the model’s predictions. Removing the predictor indicating whether the team in possession of the ball was the home team, increased the cross validation mean log-loss slightly to 0.4017. Removing pregame elo difference had the largest effect, as the full model had a cross validation mean log loss of 0.3996, and the predictor set without Elo difference had a cross validation mean log loss of 0.436. This tells us that elo difference is an extremely important predictor when estimating the team in possession of the ball’s win probability. The simple model performed the worst, with a cross validation mean log loss of 0.4417031. Each one of the predictor sets selected the same tuning parameters: 100 trees, minimum node size of 30, and a maximum depth of 5. These values were either the highest or lowest value in the range tuned on, so they may not be the optimal values for the parameters.
 
 ### Testing
 
 
-```{r}
-#Fitting best model on training data and testing it on test data
-
-set.seed(123)
-final_rec <- recipe(reformulate(wp1_no_rec, response = "pos_team_win"), data = train)
-best_model <- CV_results %>%
-  arrange(mean)%>%
-  slice(1)
-
-final_spec <- boost_tree(trees = best_model$trees,
-  tree_depth = best_model$tree_depth, learn_rate = 0.1,
-  min_n = best_model$min_n, sample_size = 0.8) %>%
-  set_engine("xgboost") %>%
-  set_mode("classification")
-
-
-final_wf <- workflow() %>%
-  add_model(final_spec) %>%
-  add_recipe(final_rec) %>%
-  fit(data = train)
-
-
-preds <- augment(final_wf, new_data = test)
-
-
-test_tbl <- bind_rows(mn_log_loss(data = preds, truth = pos_team_win, .pred_0),
-                      brier_class(data = preds, truth = pos_team_win, .pred_0),
-                      accuracy(data = preds, truth = pos_team_win, estimate = .pred_class)) %>%
-  select(.metric, .estimate) %>%
-  mutate(.metric = c("Log-loss", "Brier Score", "Accuracy"))%>%
-  kable(digits = 4, caption = "XGBoost Test Performance on 2025 Held Out Season",
-        col.names = c("Metric", "Estimate"))
-
-
-test_tbl
-
+```{r xgb-test-table}
+show_tbl(select(xgb_results, log_loss, brier, accuracy),
+         "XGBoost test performance on the 2025 season",
+         c("Log loss", "Brier score", "Accuracy"))
 ```
 
 
@@ -1331,29 +704,10 @@ Evaluating the final model on the held out 2025 season, it achieved a mean log-l
 ### By-Down Analysis
 
 
-```{r}
-#By down analysis
-
-loss <- preds %>%
-  group_by(down) %>%
-  mn_log_loss(truth = pos_team_win, .pred_0)
-
-brier <- preds %>%
-  group_by(down) %>%
-  brier_class(truth = pos_team_win, .pred_0)
-
-
-accuracy <- preds %>%
-  group_by(down) %>%
-  accuracy(truth = pos_team_win, estimate = .pred_class)
-
-
-fourth_tbl <- bind_rows(loss, brier, accuracy)%>%
-  select(down, .metric, .estimate)%>%
-  pivot_wider(names_from = .metric, values_from = .estimate)%>%
-  kable(digits = 4, col.names = c("Down", "Log-loss", "Brier Score", "Accuracy"),
-        caption = "XGBoost Test Performance by Down on 2025 Held Out Season")
-fourth_tbl
+```{r xgb-down-table}
+show_tbl(select(xgb_by_down, down, log_loss, brier, accuracy),
+         "XGBoost test performance by down (2025)",
+         c("Down", "Log loss", "Brier score", "Accuracy"))
 ```
 
 
@@ -1361,17 +715,18 @@ The XGBoost model’s performance was similar across all four downs. First down 
 
 ### Calibration
 
-```{r}
-#Calibration Plot
- preds %>%
+```{r xgb-calibration}
+xgb_preds %>%
   mutate(bin = ntile(.pred_1, 10)) %>%
   group_by(bin) %>%
-  summarise(pred_wp = mean(.pred_1), actual_wp = mean(pos_team_win == "1"), .groups = "drop") %>%
-  ggplot(aes(pred_wp, actual_wp)) +
-  geom_abline(linetype = 2) + geom_point() + geom_line() +
-  coord_equal(xlim = c(0,1), ylim = c(0,1)) +
-  labs(x = "Predicted Win Probability", y = "Observed Win Rate",
-       title ="XGBoost WP Calibration (2025 Test Season)") +
+  summarise(predicted = mean(.pred_1), observed = mean(pos_team_win == "1"), .groups = "drop") %>%
+  ggplot(aes(predicted, observed)) +
+  geom_abline(linetype = "dashed") +
+  geom_point() +
+  geom_line() +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Predicted win probability", y = "Observed win rate",
+       title = "XGBoost Calibration (2025 Test Season)") +
   theme_bw()
 ```
 
@@ -1383,6 +738,26 @@ The calibration plot from the XGBoost model on the held out 2025 season shows th
 Overall, our results show that in-game win probability in college football can be estimated reliably with several modeling approaches. In the 2025 test season, the expanded logistic regression (log loss 0.3895, accuracy 81.36%) and the GAM (log loss 0.3902, accuracy 81.33%) performed almost identically, and XGBoost was similarly competitive. The neural network had the weakest test scores, but was still very close to all fo the other models. The models were generally well calibrated, and performance was largely consistent across all four downs. Added flexibility did not necessarily improve predictions: in the GAM, accounting for how score difference interacts with time remaining mattered more than tuning the splines. This suggests that a simple, interpretable model with well-chosen predictors and meaningful interactions may be as effective as a more complex one. However, because the differences between models are small, they should be evaluated on the same test observations before any one is declared the best.
 
 We recommend the expanded logistic regression. It performs as well as the others, is the simplest model, and has coefficients that show how each game-state variable relates to the log-odds of winning, which matters for coaches and broadcasters who need to explain the number.
+
+As an example, the figure below refits the recommended logistic regression on 2023 through 2025 and applies it to the 2025 Texas vs. Texas A&M game. That game is part of the data used for the refit, so this is an illustration and not a test of accuracy.
+
+```{r game-example, fig.height=3.5}
+tx <- lr_data %>%
+  filter(game_id %in% wp1_data$game_id[wp1_data$year == 2025 &
+                                         wp1_data$home == "Texas" &
+                                         wp1_data$away == "Texas A&M"])
+tx$p <- predict(glm(lr_full, data = lr_data, family = binomial), tx, type = "response")
+tx %>%
+  mutate(texas_wp = if_else(is_home == 1, p, 1 - p),
+         elapsed = (3600 - game_secs_rem) / 900) %>%
+  arrange(elapsed) %>%
+  ggplot(aes(elapsed, texas_wp)) +
+  geom_line(colour = "#BF5700", linewidth = 0.8) +
+  scale_x_continuous(breaks = 0:4, labels = c("Q1", "Q2", "Q3", "Q4", "End")) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(title = "2025: Texas vs. Texas A&M", x = NULL, y = "Texas win probability") +
+  theme_bw()
+```
 
 # Limitations and Future Work
 
@@ -1408,19 +783,6 @@ Ouyang, Yan, et al. “Integration of Machine Learning XGBoost and SHAP Models f
 Sakib, Nazmus. “Understanding Xgboost Parameters in Depth | by Nazmus Sakib | Medium.” Understanding XGBoost Parameters in Depth, 23 Apr. 2025, medium.com/@nasa.sakib48/understanding-xgboost-parameters-in-depth-d8b58215f840.
 Senthivel, Selvan, et al. “Next Gen Stats Decision Guide: Predicting Fourth-Down Conversion.” AWS Machine Learning Blog, Amazon Web Services, 18 Nov. 2021, aws.amazon.com/blogs/machine-learning/next-gen-stats-decision-guide-predicting-fourth-down-conversion/.
 “Texas 27-17 Texas A&M (Nov 28, 2025) Final Score.” ESPN, ESPN Internet Ventures, www.espn.com/college-football/game/_/gameId/401752792/texas-am-texas. Accessed 9 Dec. 2026.
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
