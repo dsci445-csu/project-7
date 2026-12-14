@@ -1,0 +1,563 @@
+---
+title: "CFB Win Probability Model"
+author: "Gavin, Andreas, Joel, and Daniel"
+output:
+  ioslides_presentation:
+    widescreen: true
+    smaller: false
+    mathjax: default
+    fig_caption: false
+---
+
+```{css style-block, echo=FALSE}
+/* ---- Look of the PDF deck: blue background, white serif text ------------- */
+slide, slides > slide, slide.backdrop { background: #0E5296 !important; color: #fff; }
+slides > slide { font-family: "Times New Roman", "TeX Gyre Termes", Georgia, serif;
+                 font-size: 22px; color: #fff; }
+slides > slide:not(.nobackground):before,
+slides > slide:not(.nobackground):after { display: none; }
+slides > slide > hgroup h1, slides > slide > hgroup h2 {
+  color: #fff !important; font-family: inherit; font-weight: 400; font-size: 40px; }
+slides > slide.title-slide hgroup h1 { font-size: 64px; text-align: left; }
+slides > slide.title-slide p { color: #fff; font-size: 28px; text-align: left; }
+slides > slide li, slides > slide p, slides > slide strong { color: #fff; }
+slides > slide a, a { color: #9fd8ff; }
+slide.smaller article, slide.smaller li, slide.smaller p { font-size: 18px; }
+slide.tiny article, slide.tiny li { font-size: 13px; }
+slides > slide.dark > hgroup h2 { color: #fff; }
+
+/* two-column layout */
+.columns { display: flex; gap: 3%; align-items: flex-start; }
+.column  { box-sizing: border-box; }
+
+/* white boxes for tables and formulas, like the PDF */
+.wtbl-wrap { display: inline-block; background: #fff; color: #000; padding: 6px 10px; margin: 6px 0; }
+table.wtbl { border-collapse: collapse; background: #fff; color: #000; }
+table.wtbl th, table.wtbl td { color: #000; background: #fff; padding: 3px 10px;
+                               border-bottom: 1px solid #ccc; text-align: left; }
+table.wtbl th { font-weight: 700; border-bottom: 2px solid #000; }
+.formula { display: inline-block; background: #fff; color: #000; padding: 6px 14px; margin: 4px 0; }
+.formula * { color: #000 !important; }
+slides > slide img { background: #fff; }
+```
+
+```{r slides-setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.width = 6.5, fig.height = 3.6,
+                      out.width = "100%", dev = "png", dpi = 150)
+
+# ---- Pull every analysis chunk straight out of the original Rmd -------------
+# The empty chunks below (packages, shared-data, xgb-cv, ...) share a label with
+# a chunk in DSCI_Final_Paper.Rmd, so knitr runs that exact code here.
+analysis_rmd <- "DSCI_Final_Paper.Rmd"
+stopifnot(file.exists(analysis_rmd))
+tmp_r <- tempfile(fileext = ".R")
+knitr::purl(analysis_rmd, output = tmp_r, documentation = 1, quiet = TRUE)
+keep <- c("packages", "download-data", "shared-data", "xgb-cv", "xgb-final", "gam-setup",
+          "gam-screen", "gam-tune", "gam-final", "logistic", "nn-data", "nn-model", "helpers")
+hdr <- grep("^## ----", readLines(tmp_r), value = TRUE)
+absent <- keep[!vapply(keep, function(k) any(startsWith(hdr, paste0("## ----", k))), logical(1))]
+if (length(absent)) stop(analysis_rmd, " is missing these labeled chunks: ", paste(absent, collapse = ", "))
+knitr::read_chunk(tmp_r, labels = keep)
+```
+
+```{r packages, include=FALSE}
+```
+
+```{r download-data, include=FALSE}
+```
+
+```{r shared-data, include=FALSE}
+```
+
+```{r xgb-cv, include=FALSE, cache=TRUE, cache.extra=data_id}
+```
+
+```{r xgb-final, include=FALSE, cache=TRUE, dependson="xgb-cv"}
+```
+
+```{r gam-setup, include=FALSE}
+```
+
+```{r gam-screen, include=FALSE, cache=TRUE, cache.extra=data_id}
+```
+
+```{r gam-tune, include=FALSE, cache=TRUE, cache.extra=data_id}
+```
+
+```{r gam-final, include=FALSE, cache=TRUE, dependson="gam-tune"}
+```
+
+```{r logistic, include=FALSE, cache=TRUE, cache.extra=data_id}
+```
+
+```{r nn-data, include=FALSE}
+```
+
+```{r nn-model, include=FALSE, cache=TRUE, cache.extra=data_id}
+```
+
+```{r helpers, include=FALSE}
+```
+
+```{r slide-helpers, include=FALSE}
+# ---- Slide-only helpers ------------------------------------------------------
+f4  <- function(x) sprintf("%.4f", x)
+pct <- function(x, d = 2) sprintf(paste0("%.", d, "f%%"), 100 * x)
+
+# White table box (like the tables in the PDF), drawn from live objects.
+# size is a CSS font-size in em.
+slide_tbl <- function(x, digits = 4, col.names = colnames(x), size = 0.8) {
+  tex <- knitr::kable(x, format = "html", digits = digits, col.names = col.names,
+                      table.attr = 'class="wtbl"', row.names = FALSE)
+  cat("\n<div class=\"wtbl-wrap\" style=\"font-size:", size, "em\">",
+      paste(tex, collapse = ""), "</div>\n\n", sep = "")
+}
+
+# Calibration plot (equal-count bins), same look on every slide
+cal_plot <- function(preds, title, line_col = "black") {
+  preds %>%
+    mutate(y = as.numeric(as.character(pos_team_win)), bin = ntile(.pred_1, 10)) %>%
+    group_by(bin) %>%
+    summarise(predicted = mean(.pred_1), observed = mean(y), .groups = "drop") %>%
+    ggplot(aes(predicted, observed)) +
+    geom_abline(linetype = "dashed", colour = "grey50") +
+    geom_line(colour = line_col) + geom_point(colour = line_col, size = 2) +
+    coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+    labs(title = title, x = "Average predicted win probability", y = "Observed win rate") +
+    theme_minimal(base_size = 11)
+}
+
+# Numbers used on several slides
+n_plays <- format(nrow(wp1_data), big.mark = ",")
+lr_basic_cv <- mean(lr_cv$basic); lr_full_cv <- mean(lr_cv$expanded)
+gam_final_row <- gam_inter %>% filter(Model == "Score x Time")
+gam_cv_ll <- gam_final_row$Log_Loss
+```
+
+## Introduction
+
+**Goal**
+
+- Estimate the probability that the team with the ball wins the game, from any play's game situation (score, time left, down, distance, field position)
+- Compare four modeling approaches and recommend the best one
+
+**Models**
+
+- Logistic regression -- Andreas
+- Generalized additive model (GAM) -- Joel
+- XGBoost -- Gavin
+- Neural network -- Daniel
+
+All four were trained on 2023--2024, tuned with 5-fold cross-validation grouped by game, and tested on 2025
+
+## Data {.smaller}
+
+**cfbfastR play by play:**
+
+- Open source repository covering college football's FBS and FCS divisions
+- Contains play by play for 2014 + seasons
+- Contains 362 unique variables
+
+Loading in Data: load_cfb_pbp (season)
+
+Maintainer: Saiem Gilani saiem.gilani@gmail.com (ORCID)
+
+**Sample:**
+
+- 2023–2025 seasons, FBS vs. FBS games only
+- Train on 2023–2024, test on 2025
+- Outcome: did the team with possession win the game?
+- Cleaning: removed missing values, tied games and overtime plays, and kept only 1st–4th down plays
+- 409,933 plays after cleaning
+
+## Predictors & Outcome Variable {.smaller}
+
+**Predictors:** down, pos_score_diff, game_secs_rem, yards_to_goal, distance, offense_tm, and defense_tm, recieves_2H, elo_diff, and is_home
+
+**Which one's were created:** game_secs_rem (calculated through TimeSecsRem), elo_diff (team with possession elo minus defense elo), and pos_score_diff, is_home (is team in possession home)
+
+**Which one's came with the data:** down, yards_to_goal, distance, offense_tm, defense_tm, and recieves_2H
+
+**Outcome:** pos_team_win (did the team with possession on that play go on to win the game)
+
+- Calculated with home_score_now and away_score_now variables and looking at the end of the game, then home_win if end game home_score_now > away_score_now. Then, pos_team_win = if_else(pos_team == home, home_win, 1 - home_win).
+
+## Mean Log-loss and Brier Score {.smaller}
+
+**Mean log-loss:** Indicates how far a prediction/estimate is to its actual value
+
+- Lower is better when models are trained and tested on the same data set
+- Further away the prediction/estimated probability is from the true value the more the prediction/estimate is penalized
+
+::: {.formula}
+$$\mathrm{Logloss} = -\frac{1}{N}\sum_{i=1}^{N}\left[y_i \ln p_i + (1-y_i)\ln(1-p_i)\right]$$
+:::
+
+**Brier Score:** Practically mean squared error for binary outcomes
+
+- F sub t represents the forecast with a probability between 0 and 1 of the t event
+- O sub t represents the outcome of the t event: 0 or 1
+
+::: {.formula}
+$$\mathrm{Brier\ score} = \frac{1}{N}\sum_{t=1}^{N}(f_t - o_t)^2$$
+:::
+
+## Logistic Regression Method
+
+- Basic model: score difference and time remaining
+- Expanded model: adding downs, distance, yards to goal, home advantage, pregame Elo difference, and a score-by-time interaction
+- Train: 2023-2024 Test: 2025
+- Compared models using five-fold cross-validation, keeping all plays from each game together
+
+## Logistic Regression Model Selection {.smaller}
+
+::::: {.columns}
+::: {.column style="width:62%"}
+```{r lr-cv-plot}
+lr_cv %>%
+  pivot_longer(c(basic, expanded), names_to = "model", values_to = "log_loss") %>%
+  mutate(model = recode(model, basic = "Basic", expanded = "Expanded")) %>%
+  ggplot(aes(fold, log_loss, colour = model)) +
+  geom_line(linewidth = 1) + geom_point(size = 2.5) +
+  scale_colour_manual(values = c(Basic = "#D55E00", Expanded = "#0072B2")) +
+  labs(subtitle = "Games kept together within folds; lower log loss is better",
+       x = "Validation fold", y = "Log Loss", colour = "Model") +
+  theme_minimal(base_size = 11)
+```
+:::
+::: {.column style="width:35%"}
+- Average validation log loss:
+
+  **basic = `r f4(lr_basic_cv)`**, **expanded = `r f4(lr_full_cv)`**
+
+- Expanded model **improved** log loss by approximately **`r sprintf("%.1f", 100 * (1 - lr_full_cv / lr_basic_cv))`%**
+- Expanded model performed better in `r if (all(lr_cv$expanded < lr_cv$basic)) "all five folds" else paste(sum(lr_cv$expanded < lr_cv$basic), "of 5 folds")` and was selected for testing
+:::
+:::::
+
+## Logistic Regression Results {.smaller}
+
+::::: {.columns}
+::: {.column style="width:48%"}
+Predicted probabilities generally matched the observed win rates.
+
+Performance was similar across downs: log loss ranged from `r f4(min(lr_by_down$log_loss))` -- `r f4(max(lr_by_down$log_loss))`
+
+Accuracy describes individual play situations, not pregame winner predictions
+
+```{r lr-test-tbl, results='asis'}
+tibble(`2025 test metric` = c("Log loss", "Brier Score", "Accuracy at threshold 0.5", "Test plays"),
+       Result = c(f4(lr_results$log_loss), f4(lr_results$brier),
+                  pct(lr_results$accuracy), format(lr_results$plays, big.mark = ","))) %>%
+  slide_tbl()
+```
+:::
+::: {.column style="width:48%"}
+```{r lr-cal}
+cal_plot(lr_preds, "Logistic Regression Calibration: 2025", "#0072B2")
+```
+:::
+:::::
+
+## XGboost Method {.smaller}
+
+**Predictors:**
+
+- Game state: down, pos_score_diff, game_secs_rem, yards_to_goal, distance, offense_tm, and defense_tm
+- Context: recieves_2H, elo_diff, is_home
+
+**Method:**
+
+- Split by seasons: train on 2023 - 2024 seasons and test on 2025
+- Built 6 different predictor sets: Simple, full, and full excluding a predictor (elo_diff, offense_tm and defense_tm, recieves_2H, is_home)
+- Tuning: I tuned tree depth, number of trees, and minimum node/child size on the same 5 fold CV grouped by game
+- For each set I chose the parameters that had the lowest CV log-loss
+- Compared the 6 different models to see what variables helped and what did not
+- Final model: the set that had the lowest overall CV log-loss
+- Test: fit the model on the training data and evaluated on the test data
+
+## Tuning Parameters: {.smaller}
+
+```{r xgb-params, results='asis'}
+tibble(`Parameter` = c("trees", "tree_depth", "min_n", "learn_rate", "sample_size"), `Tune or Set` = c("Tune on 100, 250, 500", "Tune on 5 and 7", "Tune on 10 and 30", "Set on 0.1", "Set on 0.8"), `Description` = c("Number of boosting trees to build. Lower learning rate requires more trees. Recommended range: (50 - 1000)", "Max depth of tree. Lower values (1-3): more bias, less variance, prevents overfitting. Higher values (7-10), less bias, higher variance, more likely to overfit. Recommended range: (3-10)", "Min sum of instance weight needed in child node. Higher: more conservative. Lower: model can capture outliers. Recommended range: (1-10)", "How much to adjust prediction after boosting step. Values (0.01-0.1): slower learning, but less likely to over fit.", "Proportion of samples used for each tree. Values < 1, prevents overfitting and increases training speed. Too low may cause overfitting")) %>%
+  slide_tbl(size = 0.8)
+```
+
+## XGboost Model Selection {.smaller}
+
+```{r xgb-sel, results='asis'}
+xgb_cv %>%
+  transmute(trees, min_n, tree_depth, metric = .metric, estimator = .estimator,
+            `n-folds` = n, std_err = signif(std_err, 5), mean = signif(mean, 6), model) %>%
+  slide_tbl(digits = 7, size = 0.8)
+```
+
+- Best Model: **`r xgb_best$model`**, although top 3 are essentially the same
+- Simple model predictors: down, game_secs_rem, and pos_score_diff
+
+## XGboost Results {.smaller}
+
+::::: {.columns}
+::: {.column style="width:45%"}
+**Overall:**
+
+```{r xgb-overall, results='asis'}
+tibble(.metric = c("mn_log_loss", "brier_class", "accuracy"),
+       .estimate = c(xgb_results$log_loss, xgb_results$brier, xgb_results$accuracy)) %>%
+  slide_tbl(digits = 7, size = 0.85)
+```
+
+**By down:**
+
+```{r xgb-down, results='asis'}
+xgb_by_down %>% select(Down = down, mn_log_loss = log_loss,
+                       brier_class = brier, accuracy) %>%
+  mutate(Down = as.character(Down)) %>%
+  slide_tbl(digits = 7, size = 0.85)
+```
+:::
+::: {.column style="width:52%"}
+```{r xgb-cal}
+cal_plot(xgb_preds, "WP Calibration (2025 Test Season)")
+```
+
+Across 10 bins the average prediction probability matches actual win rate closely
+:::
+:::::
+
+## Generalized Additive Model (GAM) Method {.smaller}
+
+**Predictors:**
+
+- Game state: down, pos_score_diff, game_secs_rem, yards_to_goal, distance
+- Context: elo_diff, is_home
+
+**Model:**
+
+- Train on 2023 - 2024 seasons, 5-fold CV grouped by game and using log-loss to determine "best" model
+- Test on 2025 season (separating by season avoids data leakage)
+
+**Model Development Comparison:**
+
+- 4 stages of model development: Linear baseline, selected spline predictors, tuned splines, and final GAM with interaction
+
+## GAM Tuning {.smaller}
+
+```{r gam-params, results='asis'}
+tibble(`Parameter` = c("Spline predictors", "score_diff_df", "yards_to_goal_df", "distance_df", "Interaction term"), `Tune` = c("Compared each predictor and combinations", "Tuned from 2-10 df", "Tuned from 2-10 df", "Tuned from 2-10 df", "Compared 4 different interactions and no interaction"), `Description` = c("Determines which predictors benefit from nonlinear relationships rather than linear relationships.", "Degrees of freedom for score difference. Controls the flexibility of the relationship between score difference and win probability.", "Degrees of freedom for yards to goal. Allows field position to have a nonlinear effect.", "Degrees of freedom for distance to first down. Allows the effect to vary across short and long yardage situations.", "Allows the effect of one predictor to depend on another predictor.")) %>%
+  slide_tbl(size = 0.8)
+```
+
+## GAM Model Selection {.smaller}
+
+```{r gam-sel, results='asis'}
+gam_table <- bind_rows(
+  gam_screen %>% filter(Model == "Baseline") %>% mutate(Model = "Linear Baseline"),
+  gam_screen %>% filter(Model == "Score + Yards + Distance") %>% mutate(Model = "Selected Spline Predictors"),
+  gam_best %>% mutate(Model = "Tuned Splines"),
+  gam_inter %>% filter(Model == "Score x Time") %>% mutate(Model = "Final GAM with Interaction"))
+gam_table %>% select(Model, Log_Loss, Brier_Score, Accuracy) %>%
+  slide_tbl(col.names = c("Model", "Log Loss", "Brier Score", "Accuracy"), size = 0.9)
+```
+
+- Score difference: `r gam_best$score_df` degrees of freedom
+- Yards to goal: `r gam_best$yards_df` degrees of freedom
+- Distance to first down: `r gam_best$distance_df` degrees of freedom
+- Interaction: score difference $\times$ game time remaining
+
+## GAM Results {.smaller}
+
+::::: {.columns}
+::: {.column style="width:52%"}
+```{r gam-tbls, results='asis'}
+tibble(Model = c("Cross-Validation", "2025 Test Data"),
+       Log_Loss = c(gam_final_row$Log_Loss, gam_results$log_loss),
+       Brier_Score = c(gam_final_row$Brier_Score, gam_results$brier),
+       Accuracy = c(gam_final_row$Accuracy, gam_results$accuracy)) %>%
+  slide_tbl(size = 0.85)
+
+gam_by_down %>% mutate(down = as.character(down)) %>%
+  select(down, plays, log_loss, brier_score = brier, accuracy) %>%
+  slide_tbl(size = 0.85)
+```
+:::
+::: {.column style="width:45%"}
+```{r gam-cal}
+cal_plot(gam_preds, "Final GAM Calibration: 2025", "darkgreen")
+```
+:::
+:::::
+
+## Neural Network Method {.smaller}
+
+**Data**
+
+- 2023–2025 seasons, FBS vs. FBS games only
+- All downs; plays with missing pregame Elo removed
+- Outcome: did the team in possession win the game?
+
+**Model**
+
+- Single-hidden-layer neural network (nnet), predictors standardized, 5 networks averaged
+- Tuned with 5-fold cross-validation (folds grouped by game) on 2023–2024
+- Refit on 2023–2024 (242,639 plays), tested on 2025 (129,876 plays)
+
+**Features**
+
+- Game state: score differential, score differential × time, time remaining, down, distance, yards to goal
+- Context: pregame Elo difference, home/away, timeouts remaining (offense and defense)
+
+**Evaluation**
+
+- One combined model, with down as a feature
+- Log loss, Brier score and accuracy on the 2025 season, overall and by down
+
+## Tuning Parameters {.smaller}
+
+```{r nn-params, results='asis'}
+tibble(`Parameter` = c("size (hidden units)", "decay", "n_models", "maxit", "entropy"), `Tune or Set` = c("Tune on 3 and 5", "Tune on 0.01 and 0.1", "Tune: 2 networks, Final: 5", "Set on 300", "Set to TRUE"), `Description` = c("Number of nodes in the hidden layer. More units: more flexible, but more likely to overfit.", "Weight decay (penalty on large weights). Higher values: smoother fit, less overfitting.", "Number of networks averaged per prediction. Averaging reduces variance from random starting weights.", "Maximum number of training iterations.", "Fits the network to log-loss with a 0-1 output, which gives a win probability.")) %>%
+  slide_tbl(size = 0.8)
+```
+
+## Model Selection {.smaller}
+
+::::: {.columns}
+::: {.column style="width:48%"}
+```{r nn-sel, results='asis'}
+nn_cv %>%
+  transmute(`Hidden units` = size, Decay = decay,
+            `CV log loss (with Elo)` = with_elo, `CV log loss (no Elo)` = no_elo) %>%
+  slide_tbl(size = 0.9)
+```
+:::
+::: {.column style="width:48%"}
+- Selected: **`r nn_best$size` hidden units, decay = `r nn_best$decay`**
+- Decay 0.1 beat 0.01 at both sizes, with and without Elo
+- Removing Elo raised CV log loss from `r f4(nn_best$with_elo)` to `r f4(nn_best$no_elo)` (about `r sprintf("%.1f", 100 * (nn_best$no_elo / nn_best$with_elo - 1))`% worse)
+- Tuning barely mattered: spread is `r f4(diff(range(nn_cv$with_elo)))` with Elo and `r f4(diff(range(nn_cv$no_elo)))` without
+- Final model: 5 averaged networks
+:::
+:::::
+
+## Neural Network Results {.smaller}
+
+::::: {.columns}
+::: {.column style="width:55%"}
+Results:
+
+```{r nn-res, results='asis'}
+bind_rows(
+  nn_by_down %>% mutate(Down = paste0(down, c("st", "nd", "rd", "th")[down]),
+                        `CV log loss` = NA_character_),
+  nn_results %>% mutate(Down = "Overall", `CV log loss` = f4(nn_best$with_elo))) %>%
+  transmute(Down, `Test plays` = format(plays, big.mark = ","),
+            `CV log loss` = coalesce(`CV log loss`, "n/a"),
+            `Test log loss` = f4(log_loss), Brier = f4(brier), Accuracy = f4(accuracy)) %>%
+  slide_tbl(size = 0.85)
+```
+:::
+::: {.column style="width:42%"}
+Calibration:
+
+```{r nn-cal}
+cal_plot(nn_preds, "Neural Network Calibration: 2025", "#1F4E9E")
+```
+:::
+:::::
+
+## Comparison Between All Models
+
+```{r compare, results='asis'}
+tibble(
+  Model = c("Logistic regression", "GAM", "XGBoost", "Neural network"),
+  `CV log loss` = c(lr_full_cv, gam_cv_ll, xgb_best$mean, nn_best$with_elo),
+  `Test log loss` = c(lr_results$log_loss, gam_results$log_loss,
+                      xgb_results$log_loss, nn_results$log_loss),
+  `Brier score` = c(lr_results$brier, gam_results$brier,
+                    xgb_results$brier, nn_results$brier),
+  Accuracy = pct(c(lr_results$accuracy, gam_results$accuracy,
+                   xgb_results$accuracy, nn_results$accuracy))) %>%
+  slide_tbl(size = 1)
+```
+
+## Limitations
+
+- Run time was a huge issue when wanting to train all of the parameters
+- Initially had season from 2021-2025 but runtime was an issue
+- No weather variables
+- No in-game injury variable
+- Much of the data set had overlapping variables
+
+## Conclusion
+
+All models performed nearly identical, with neural network being the worst, but we are assuming that much of the difference in model performance is due to variance.
+
+We didn't find a need to use more complex models since Logistic regression performed very well.
+
+In the end, Logistic regression is our recommendation due to it being the simplest model and the easiest to interperant, while still performing adequately.
+
+## Best Model vs. ESPN {.smaller}
+
+Context: Texas ranked #17 and Texas A&M ranked #3, Texas home game, Texas ELO diff = -16
+
+::::: {.columns}
+::: {.column style="width:52%"}
+```{r espn-lr}
+# Best model (logistic regression) refit on 2023-2025, then run on the Texas game
+game_id_ex <- wp1_data %>%
+  filter(year == 2025, home == "Texas", away == "Texas A&M") %>%
+  pull(game_id) %>% unique()
+lr_all <- glm(lr_full, data = lr_data, family = binomial)
+tx <- lr_data %>% filter(game_id %in% game_id_ex)
+tx$.pred_1 <- predict(lr_all, tx, type = "response")
+tx %>%
+  mutate(texas_wp = if_else(is_home == 1, .pred_1, 1 - .pred_1),
+         elapsed = (3600 - game_secs_rem) / 900) %>%
+  arrange(elapsed) %>%
+  ggplot(aes(elapsed, texas_wp)) +
+  geom_line(colour = "#BF5700", linewidth = 0.8) +
+  scale_x_continuous(breaks = 0:4, labels = c("Q1", "Q2", "Q3", "Q4", "End")) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(title = "Logistic regression", x = NULL, y = "Texas win probability") +
+  theme_bw(base_size = 11)
+```
+:::
+::: {.column style="width:45%"}
+**ESPN:**
+
+```{r espn-img, results='asis'}
+# Save a screenshot of ESPN's win probability chart next to this file as espn_wp.png
+if (file.exists("espn_wp.png")) {
+  cat("\n![](espn_wp.png){width=100%}\n\n")
+} else {
+  cat("\n*(add espn_wp.png to this folder to show ESPN's chart here)*\n\n")
+}
+```
+:::
+:::::
+
+Color Hex: https://cockrell.utexas.edu/communications-and-marketing/brand/colors/
+
+## Sources {.tiny}
+
+- Dembla, Gaurav. "Intuition behind Log-Loss Score | Towards Data Science." Towards Data Science, 17 Nov. 2020, towardsdatascience.com/intuition-behind-log-loss-score-4e0c9979680a/.
+- "Getting Started with Cfbfastr: College Football Analytics in R." • cfbfastR, cfbfastr.sportsdataverse.org/articles/intro.html. Accessed 9 Dec. 2026.
+- Gilani, Saiem, et al. "CFBFASTR-Package: Cfbfastr: Access College Football Play by Play Data." RDocumentation, www.rdocumentation.org/packages/cfbfastR/versions/3.0.0/topics/cfbfastR-package. Accessed 9 Dec. 2026.
+- Gilani, Saiem, et al. "Getting Started with Cfbfastr: College Football Analytics in R." • cfbfastR, cfbfastr.sportsdataverse.org/articles/intro.html. Accessed 9 Dec. 2026.
+- Gilani, Saiem, et al. Readme, ftp.fau.de/cran/web/packages/cfbfastR/readme/README.html. Accessed 9 Dec. 2026.
+- Goldstein-Greenwood, Jacob. "A Brief on Brier Scores." A Brief on Brier Scores | UVA Library, University of Virginia Library, 15 Feb. 2021, library.virginia.edu/data/articles/a-brief-on-brier-scores.
+- "How to Change Colors in Ggplot2 Line Plot in R ?" GeeksforGeeks, GeeksforGeeks, 29 July 2021, www.geeksforgeeks.org/r-language/how-to-change-colors-in-ggplot2-line-plot-in-r/.
+- Sakib, Nazmus. "Understanding Xgboost Parameters in Depth | by Nazmus Sakib | Medium." Understanding XGBoost Parameters in Depth, 23 Apr. 2025, medium.com/@nasa.sakib48/understanding-xgboost-parameters-in-depth-d8b58215f840.
+- "Texas 27-17 Texas A&M (Nov 28, 2025) Final Score." ESPN, ESPN Internet Ventures, www.espn.com/college-football/game/_/gameId/401752792/texas-am-texas. Accessed 9 Dec. 2026.
+
+## Sources (Summer Research) {.tiny}
+
+- Baldwin, Ben. "nflfastR EP, WP, CP xYAC, and xPass Models." Open Source Football, 5 Feb. 2021, www.opensourcefootball.com/posts/2020-09-28-nflfastr-ep-wp-and-cp-models/.
+- Brill, Ryan S., et al. "Analytics, Have Some Humility: A Statistical View of Fourth-Down Decision Making." arXiv, version 4, 19 Jan. 2024, arxiv.org/abs/2311.03490v4.
+- Brill, Ryan S., et al. "Moving from Machine Learning to Statistics: The Case of Expected Points in American Football." arXiv, 7 Sept. 2024, arxiv.org/abs/2409.04889v1.
+- "Configure XGBoost 'reg:pseudohubererror' Objective." XGBoosting, xgboosting.com/configure-xgboost-regpseudohubererror-objective/. Accessed 22 Oct. 2026.
+- DeAntonis, James. Football Analytics: A Hidden Markov Model Approach to Football Season Modeling. 2018. Boston College, honors thesis. www.columbia.edu/~jad2295/Projects/Football%20Analytics.pdf.
+- Nazma Sabreen. "Ever Wondered Which Objective Functions Work Well for What Kind of Distribution of Data in Xgboost?" Kaggle, [post date], www.kaggle.com/discussions/questions-and-answers/374893. Accessed 22 Oct. 2026.
+- Ouyang, Yan, et al. "Integration of Machine Learning XGBoost and SHAP Models for NBA Game Outcome Prediction and Quantitative Analysis Methodology." PLOS ONE, vol. 19, no. 7, 2024, article e0307478, https://doi.org/10.1371/journal.pone.0307478.
+- Senthivel, Selvan, et al. "Next Gen Stats Decision Guide: Predicting Fourth-Down Conversion." AWS Machine Learning Blog, Amazon Web Services, 18 Nov. 2021, aws.amazon.com/blogs/machine-learning/next-gen-stats-decision-guide-predicting-fourth-down-conversion/.
