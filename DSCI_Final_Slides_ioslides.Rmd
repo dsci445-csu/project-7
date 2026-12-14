@@ -46,24 +46,64 @@ knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
                       fig.align = "center", fig.width = 6.5, fig.height = 3.6,
                       out.width = "100%", dev = "png", dpi = 150)
 
-# ---- Pull every analysis chunk straight out of the original Rmd -------------
-# The empty chunks below (packages, shared-data, xgb-cv, ...) share a label with
-# a chunk in DSCI_Final_Paper.Rmd, so knitr runs that exact code here.
+# ---- Pull the analysis code straight out of the paper -----------------------
+# Chunks are found by a distinctive line of code (or the chunk label), so the
+# paper does not need any special labels. Change the file name if yours differs.
+# Keep this file in the SAME FOLDER as the paper so the cached .rds files
+# (nn_cv_results.rds, cfb_wp_model_elo.rds) are shared and not recomputed.
 analysis_rmd <- "DSCI_Final_Paper.Rmd"
-stopifnot(file.exists(analysis_rmd))
-x <- readLines(analysis_rmd, warn = FALSE, encoding = "UTF-8")
-keep <- c("packages", "download-data", "shared-data", "xgb-cv", "xgb-final", "gam-setup",
-          "gam-screen", "gam-tune", "gam-final", "logistic", "nn-data", "nn-model", "helpers")
-starts <- grep("^```[{]r ", x)
-ends <- grep("^```[[:space:]]*$", x)
-labs <- sub("^```[{]r ([^,} ]+).*$", "\\1", x[starts])
-absent <- setdiff(keep, labs)
-if (length(absent)) stop(analysis_rmd, " is missing these labeled chunks: ", paste(absent, collapse = ", "))
-code <- unlist(lapply(keep, function(k) {
-  i <- starts[labs == k]
-  j <- min(ends[ends > i])
-  c(paste("## ----", k, "----"), x[(i + 1):(j - 1)], "")
-}))
+if (!file.exists(analysis_rmd))
+  stop("Can't find ", analysis_rmd, " in ", getwd(),
+       ". Put the paper next to this file or edit analysis_rmd above.")
+
+x      <- readLines(analysis_rmd, warn = FALSE, encoding = "UTF-8")
+starts <- grep("^```[{]r", x)
+ends   <- grep("^```[[:space:]]*$", x)
+chunks <- lapply(starts, function(s) {
+  e <- min(ends[ends > s])
+  list(header = x[s],
+       body   = if (e - s > 1) x[(s + 1):(e - 1)] else character(0),
+       skip   = grepl("eval *= *FALSE", x[s]))
+})
+
+find_chunk <- function(anchor, after = 0) {
+  hit <- Filter(function(i)
+    i > after && !chunks[[i]]$skip &&
+      (any(grepl(anchor, chunks[[i]]$body, fixed = TRUE)) ||
+         grepl(anchor, chunks[[i]]$header, fixed = TRUE)),
+    seq_along(chunks))
+  if (!length(hit))
+    stop("No chunk in ", analysis_rmd, " contains: ", anchor,
+         "\nThe paper was probably edited; update the anchor in slides-setup.")
+  hit[[1]]
+}
+
+# all chunks from the first one containing `from` through the next one containing `to`
+grab <- function(from, to = from) {
+  a <- find_chunk(from)
+  b <- find_chunk(to, after = a - 1)
+  unlist(lapply(a:b, function(i) c(chunks[[i]]$body, "")))
+}
+
+sections <- list(
+  "packages"      = grab("library(kableExtra)"),
+  "download-data" = grab("pbp_raw <- map_dfr"),
+  "shared-data"   = grab("wp1_data <- pbp %>%"),
+  "xgb-cv"        = grab("Tuning_mult_feats <- function"),
+  "xgb-final"     = grab("final_rec <- recipe(reformulate(wp1_no_rec"),
+  "gam-setup"     = grab("#Data GAM"),
+  "gam-screen"    = grab("# Set up metrics, cross-validation, and model",
+                         "gam_all_spline_comparison <- bind_rows("),
+  "gam-tune"      = grab("# Recipe with tunable degrees of freedom",
+                         "gam_final_cv_results <- gam_interaction_results"),
+  "gam-final"     = grab("gam_final_evaluation <- gam_final_preds"),
+  "logistic"      = grab("{r prepare-logistic-data",
+                         "logistic_by_down <- logistic_evaluation"),
+  "nn-data"       = grab("{r nn-data"),
+  "nn-model"      = grab("{r nn-functions", "{r nn-final")
+)
+code <- unlist(lapply(names(sections), function(k)
+  c(paste("## ----", k, "----"), sections[[k]])))
 knitr::read_chunk(lines = code)
 ```
 
@@ -74,6 +114,11 @@ knitr::read_chunk(lines = code)
 ```
 
 ```{r shared-data, include=FALSE}
+```
+
+```{r data-id, include=FALSE}
+# used only to invalidate the knitr cache if the data change
+data_id <- list(nrow(wp1_data), sum(wp1_data$pos_team_win, na.rm = TRUE))
 ```
 
 ```{r xgb-cv, include=FALSE, cache=TRUE, cache.extra=data_id}
@@ -88,7 +133,7 @@ knitr::read_chunk(lines = code)
 ```{r gam-screen, include=FALSE, cache=TRUE, cache.extra=data_id}
 ```
 
-```{r gam-tune, include=FALSE, cache=TRUE, cache.extra=data_id}
+```{r gam-tune, include=FALSE, cache=TRUE, cache.extra=data_id, dependson="gam-screen"}
 ```
 
 ```{r gam-final, include=FALSE, cache=TRUE, dependson="gam-tune"}
@@ -100,10 +145,58 @@ knitr::read_chunk(lines = code)
 ```{r nn-data, include=FALSE}
 ```
 
-```{r nn-model, include=FALSE, cache=TRUE, cache.extra=data_id}
+```{r nn-model, include=FALSE}
+# not knitr-cached on purpose: the paper's code already caches the tuning
+# results and the final model in .rds files
 ```
 
-```{r helpers, include=FALSE}
+```{r slide-objects, include=FALSE}
+# ---- Map the paper's object names to the names the slides use ---------------
+
+# Logistic regression (Andreas)
+lr_data    <- logistic_data
+lr_full    <- formula(logistic_full)
+lr_cv      <- cv_results                      # fold, basic, expanded
+lr_results <- tibble(plays    = nrow(logistic_test),
+                     log_loss = logistic_test_results$log_loss,
+                     brier    = logistic_test_results$brier_score,
+                     accuracy = logistic_test_results$accuracy)
+lr_by_down <- logistic_by_down %>% rename(brier = brier_score)
+lr_preds   <- logistic_test %>% mutate(.pred_1 = logistic_test_prob)
+
+# XGBoost (Gavin)
+xgb_cv      <- bind_rows(simple, full, no_elo, no_tm, no_home, no_rec) %>% arrange(mean)
+xgb_best    <- slice(xgb_cv, 1)
+xgb_preds   <- preds
+xgb_results <- tibble(
+  log_loss = yardstick::mn_log_loss(preds, truth = pos_team_win, .pred_0)$.estimate,
+  brier    = yardstick::brier_class(preds, truth = pos_team_win, .pred_0)$.estimate,
+  accuracy = yardstick::accuracy(preds, truth = pos_team_win, estimate = .pred_class)$.estimate)
+xgb_by_down <- preds %>%
+  group_by(down) %>%
+  summarise(log_loss = yardstick::mn_log_loss_vec(pos_team_win, .pred_0),
+            brier    = yardstick::brier_class_vec(pos_team_win, .pred_0),
+            accuracy = yardstick::accuracy_vec(pos_team_win, .pred_class),
+            .groups = "drop")
+
+# GAM (Joel)
+gam_screen  <- gam_all_spline_comparison
+gam_best    <- gam_joint_results %>% slice_min(Log_Loss, n = 1, with_ties = FALSE)
+gam_inter   <- gam_interaction_results
+gam_results <- tibble(log_loss = gam_final_results$Log_Loss,
+                      brier    = gam_final_results$Brier_Score,
+                      accuracy = gam_final_results$Accuracy)
+gam_by_down <- gam_final_by_down %>% rename(brier = brier_score)
+gam_preds   <- gam_final_preds
+
+# Neural network (Daniel)
+names(nn_cv)[names(nn_cv) == "cv_log_loss"]       <- "with_elo"
+names(nn_cv)[names(nn_cv) == "cv_log_loss_noelo"] <- "no_elo"
+nn_best    <- nn_cv %>% slice_min(with_elo, n = 1, with_ties = FALSE)
+nn_results <- nn_metrics(nn_test)              # one row: plays, log_loss, brier, accuracy
+nn_by_down <- bind_rows(lapply(1:4, function(d)
+  cbind(down = d, nn_metrics(filter(nn_test, down == d)))))
+nn_preds   <- nn_test %>% transmute(pos_team_win = win, .pred_1 = wp)
 ```
 
 ```{r slide-helpers, include=FALSE}
