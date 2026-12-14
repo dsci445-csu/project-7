@@ -1,0 +1,268 @@
+---
+title: "DSCI 445 Final Project"
+author: "Gavin Cooper, Daniel Lucas, Andreas Anastassiades, Joel Trutwin"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{float}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.align = "center", fig.pos = "H")
+```
+
+Topic: Using the cfbfastR data set which contains play-by-play college football games, which statistical models perform best when predicting a teams in game winning probability, and does performance of these models differ by down?
+
+# Motivation
+
+In football, win probability models estimate a team's chance of winning a game based on a specific game state: down, distance to a first down, distance to a touchdown, score differential, time remaining, and other factors. For television broadcasts, post-game analysis, and coaching staff, these models help with analysis of decision-making and quantifying pivotal moments by adding numerical context to what is happening on the field. For our project we will be focusing our attention on college football’s division one FBS.
+
+Many models can be used to estimate win probability of a given game state, with each model interchanging interpretability and flexibility in different ways. Logistic regression models the log-odds of winning the game as a linear combination of predictors, allowing for simple interpretation. For example, you directly know if an increase of one unit changes some predictor will increase or decrease your winning odds. A downside of logistic regression is the model doesn’t naturally account for interactions between predictors, while other models we will be testing will. In college football, a noticeable interaction between game-state variables on win probability is score differential and time. A seven point lead in the first quarter doesn’t have the same effect on win probability as a seven point lead in the fourth quarter does. To account for this in a logistic regression model you have to manually set an interaction between score differential and time remaining.
+
+Generalized additive models, known as GAMs, apply more flexibility in comparison to logistic regression, allowing for relationships between predictors and win probability to be nonlinear. Similar to logistic regression, GAMs are additive models, so we can examine the effect of each predictor on win probability when holding other predictors constant. The model is fit on a log-odds scale, which can be then represented as a probability. In our project, we fit natural splines to selected predictors. Natural splines are non-linear curves that reduce high variance at the outer range of predictors, by constraining itself to be linear at the boundary, which allows for more consistent estimates at the boundaries. Because GAMs are additive, it does not automatically account for interactions between predictors, so to account for interactions in our model set up, we have to manually set interactions between our predictors.
+
+XGBoost is a type of tree model that uses boosting to grow the trees sequentially, where each iteration of growing trees fits to the errors of the trees before it. This method assumes no form in distributions and relationships within the data. It naturally accounts for non linearity as well as interactions between predictors without having to hard code these into our model. A drawback from this approach is the difficulty in interpretation. The limit of interpretation is analyzing feature importance, which shows what predictors the model relied on the most.
+
+A neural network is a complex model that accounts for nonlinear relationships and interactions without having to hard code these into the model beforehand. The model passes the predictors through a hidden layer of weighted nonlinear functions, and sequentially updates weights through optimization to minimize training score. This approach can lead to overfitting, so for our project we limit it to a small hidden layer with a decay penalty and average the predictions of multiple networks. A drawback of this model is the lack of interpretability, as it does not show how any predictor affects win probability.
+
+These models in order go from least to most flexible. More flexible models can lower bias, but in turn increase variance through the bias-variance relationship. It is not clear whether more flexibility will outperform less flexible models when estimating win probability in college football. If the less flexible models perform similarly or better then that is the best choice for estimating win probability, as these models will allow for greater interpretability which can be useful for different stakeholders in college football.
+
+This project will compare logistic regression, GAM, XGBoost, and neural network models on the open source cfbfastR play-by-play data to determine which model performed best when predicting win probability for college football teams in possession of the ball, given game state. For each model, we train on the 2023-2024 seasons, tune parameters on the training data using a 5-fold cross validation group by game, and choose the combination of parameters that had the lowest mean log-loss. We then evaluate our models on the held out 2025 season, using accuracy at a threshold of 0.5, brier score, and mean log-loss. To further analyze our models, we check performance on each of the downs, as game situations can differ from down to down. We also use calibration techniques to check for systematic overestimation or underestimation.
+
+# Methodology
+
+I used a neural network to estimate the probability that the team in possession of the ball goes on to win the game. The analysis used FBS vs. FBS play-by-play data from the 2023– 2025 seasons, with 2023–2024 for training and 2025 held out for testing. I kept plays on first through fourth down and removed plays with missing values, including missing pregame Elo. The predictors were score differential, a score differential by time term, time remaining, down, distance to a first down, yards to goal, pregame Elo difference, home or away status, and the timeouts remaining for the offense and defense. I standardized all predictors using the training data so that predictors with large values, such as seconds remaining, would not dominate the fit.
+
+I used a neural network to estimate the probability that the team in possession of the ball goes on to win the game. The analysis used FBS vs. FBS play-by-play data from the 2023– 2025 seasons, with 2023–2024 for training and 2025 held out for testing. I kept plays on first through fourth down and removed plays with missing values, including missing pregame Elo. The predictors were score differential, a score differential by time term, time remaining, down, distance to a first down, yards to goal, pregame Elo difference, home or away status, and the timeouts remaining for the offense and defense. 
+
+I fit a single-hidden-layer neural network using the nnet package in R. The network passes the predictors through a hidden layer of logistic units and outputs a win probability, and it was fit by minimizing log loss with up to 300 iterations. Because a neural network can overfit, and because random starting weights make each fit slightly different, I limited its flexibility with a small hidden layer and a weight decay penalty, and averaged the predictions of several networks.
+
+I tuned the number of hidden units (3 or 5) and the weight decay (0.01 or 0.1) using fivefold cross-validation on the 2023–2024 seasons, keeping all plays from the same game in the same fold. During tuning I averaged 2 networks per fit, and I selected the combination with the lowest mean log loss. I repeated the tuning without pregame Elo difference to see how much it contributed. The final model averaged 5 networks fit on all training plays and was evaluated on the 2025 season using mean log loss, Brier score, and accuracy at a 0.5 threshold, overall and for each down. I also made a calibration plot comparing average predicted win probabilities with observed win rates in ten probability groups.
+
+## Logistic Regression (Andreas)
+
+I used logistic regression to estimate the probability that the team in possession of the ball would ultimately win the game. The analysis used FBS college football play-by-play data from the 2023-2025 seasons. I trained the models using the 2023 and 2024 seasons and kept the 2025 season for testing. Observations with missing predictor values were removed, and the analysis was restricted to regulation plays with positive time remaining.
+
+I compared two logistic regression models. The basic model included score differential and time remaining. The expanded model had additional predictors, including down, yards to gain, yards to goal, home-field status, and pregame Elo differential. Also, an interaction between score differential and time remaining was included to account for the changing importance of a lead as the game progresses. Down was treated as a categorical variable, with first down serving as the reference category.
+
+To determine which model performed better, I used five-fold cross-validation, keeping all plays from the same game within the same fold to prevent data leakage. Then, the model with the lowest average validation log loss was selected and evaluated on the held-out 2025 season using log loss, Brier score, and accuracy with a classification threshold of 0.5.
+
+Finally, I constructed a calibration plot to compare predicted win probabilities with observed win rates and evaluated predictive performance separately for each down to determine whether the model performed consistently across different game situations.
+
+## Generalized Additive Model (Joel)
+
+I used a generalized additive model (GAM) to figure out the chances that the team with the ball would win the game. For this analysis, I looked at FBS college football play-by-play data from the 2023 to 2025 seasons. I trained my model on the data from 2023 and 2024, saving the 2025 season to test how well it worked later. I made sure to remove any observations that had missing values and only focused on regulation plays during the first through fourth downs when there was still positive time left on the clock. The factors I considered included score difference, time remaining, down and distance to a first down, yards to goal, whether the team was at home, and the pregame Elo ratings. I treated down as a category since it doesn’t really make sense to treat it as a numerical value.
+
+To see which predictors could benefit from a more flexible approach, I first set up a basic logistic regression model that included all seven factors without using natural splines. Then, I tested applying natural splines to each of the quantitative predictors on their own, starting with four degrees of freedom. After checking out the individual predictors, I tried out different combinations of the splines to find the best fit compared to the baseline. Using five-fold cross-validation log loss, I found that score difference, yards to goal, and distance to a first down worked best as spline predictors.
+
+Once I narrowed it down, I fine-tuned their degrees of freedom individually, testing values from 2 to 10 while keeping the other predictors at four. Instead of testing every possible combination, which would take forever, I used the individual results to focus on 30 combinations. The best setup ended up being three degrees of freedom for score difference, nine for yards to goal, and ten for distance to a first down. I also looked at four different interaction terms to see if they improved the model; the interaction between score difference and time remaining turned out to be the most valuable, so I included that in the final model. This interaction helps capture how a team's lead becomes more or less important as the game moves along.
+
+Throughout all my model selection and tuning, I used five-fold cross-validation grouped by game. This way, plays from the same game wouldn’t end up in both the training and validation sets at the same time. I then fitted the final GAM using the entire training dataset and evaluated it on the 2025 season using mean log loss, Brier score, and accuracy at a 50% threshold. I also checked the performance across all four downs separately. In the end, I created a calibration plot by grouping predicted probabilities into ten equal intervals and compared the average predicted win probabilities with the actual win rates in each group.
+
+## XGBoost (Gavin)
+
+The XGBoost model, like the other models, was used to predict whether the team in possession of the ball, on a given play, went on to win the game. For this model we filtered the data set to only have FBS vs. FBS play-by-play observations from the 2023-2025 seasons. We restricted plays on first through fourth down that had values in its yards to goal and distance variables. The model was trained on 2023 through 2024 season and tested on the held out 2025 season. We split by seasons to avoid data leakage, limiting our bias in our estimations.
+
+In the training step, we compared 6 different feature sets. The simple model, or sometimes called baseline, used down, score differential, and time remaining as its predictors. The full model added yards to goal, offensive and defensive timeouts remaining, distance to first down, an indicator of whether the team in possession receives the second half kickoff, pregame elo difference, and an indicator of whether the team in possession is the home team. The remaining predictor sets consisted of the full model, while holding out a single different predictor for each of the sets. The first held out elo differential, the second held out timeouts, the third held out the indicator of whether the team in possession was the home team, and lastly the fourth held out the indicator of whether the team in possession received the second half kickoff. Doing this allowed us to compare each of these sets, to see which of these held out predictors contributed the most to the performance of the model. Each of these 6 predictor sets was tuned on the training set, using 5-fold cross validation grouped by game. We tuned the number of trees (100, 250, 500), the depth of the trees (5, 7), and the minimum node size (10, 30). The parameter learning rate was fixed at 0.1 and the subsample proportion was set at 0.8. These parameter values were acquired through research. For each of the 6 predictor sets, the parameter combination that resulted in the lowest cross validation mean log-loss was kept, and the predictor set that had the lowest overall cross validation mean log-loss was chosen for our final XGBoost model.
+
+The final model was then fitted on the entire training set (2023 through 2024 seasons) and evaluated on the 2025 held out season. To evaluate the performance and to compare across the models, we used the same three statistics: accuracy at a 0.5 threshold, brier score, and mean log-loss. Furthering our analysis, we grouped by downs to see if the predictive performance stayed consistent across all downs, as well as building a calibration plot to determine if our model systematically overestimates or underestimates predicted win probability. The calibration plot was designed through sorting the 2025 season test plays by their predicted win probability into 10 bins with the same number of plays in each. In each bin, we calculated the average predicted win probability and the observed win rate, which represents the proportion of plays where the team with possession of the ball went on to win the game. We plotted each of the bins with observed win rate on the y axis and predicted win probability on the x-axis. In the plot we drew a 45-degree line which represents a perfectly calibrated model. A well calibrated model has its points close to the 45-degree line. Points that are above the line show the model overestimated win probability in that given range (bin), while points below the line show our model underestimated win probability in that given range. Finally, we compared the XGBoost model’s performance with the other models: logistic regression, GAM, and neural network. The model that had the best performance was fit on 2023 through 2025 seasons. This “best” model predicted play-by-play win probability on the 2025 Texas vs. Texas A&M game and was plotted to compare with ESPN’s win probability plot from the same game.
+
+# Results
+
+## Generalized Additive Model (Joel)
+
+In the first stage of figuring out which model to use, I wanted to see if adding natural splines would make my predictions any better compared to sticking with the basic logistic regression model. The baseline model had a cross-validation log loss of 0.39948, which was my starting point. After trying out different spline predictors and combinations, I found that using natural splines for factors like score difference, yards to goal, and distance to a first down yielded the best results, bringing the log loss down to 0.39922. While that was a slight improvement over the baseline, the change wasn't huge, which suggested that just incorporating nonlinear relationships wasn’t a game-changer for my model’s predictions.
+
+Once I narrowed down the spline predictors, I tweaked the degrees of freedom for each one to see how much flexibility would work best. The score difference seemed to shine with three degrees of freedom, while yards to goal and distance to a first down needed a bit more room to breathe, doing better with nine and ten degrees of freedom, respectively. Still, the differences in log loss among the various options were pretty minor, which meant that the model didn't seem to be overly affected by how flexible I made each predictor.
+
+```{r, fig.cap="GAM natural spline tuning", out.width="90%"}
+
+```
+
+I ran some individual tuning tests and ended up narrowing things down to 30 different combinations to try out. The combo I picked gave me an average cross-validation log loss of 0.39919, which is about a 0.07% improvement over the baseline using logistic regression. So, while joint tuning did help a bit, the difference was pretty small considering how much more flexibility and time it took to run the computations.
+
+The biggest boost came when I included an interaction between the score difference and the time left in the game. That brought the average cross-validation log loss down to 0.39368, which is roughly a 1.38% improvement compared to the jointly tuned model without that interaction. This makes sense in football—when a team is ahead, their chance of winning becomes even more critical as time winds down. I did test out some other interactions, but they didn’t really help, so I decided to stick with just the score difference and time remaining interaction in the final model.
+
+```{r}
+knitr::kable(read.delim(text = "Model|Log Loss|Brier Score|Accuracy
+Linear Baseline|0.3994804|0.1297528|0.8102941
+Selected Spline Predictors|0.3992164|0.1296768|0.8103047
+Tuned Splines|0.3991886|0.1296758|0.8101308
+Final GAM with Interaction|0.3936759|0.1281238|0.8126760", sep = "|", check.names = FALSE, colClasses = "character"), caption = "GAM cross-validation results")
+```
+
+The table shows that the final GAM really outperformed everything else when we looked at the three evaluation metrics. It reduced the average cross-validation log loss by about 1.45% compared to the original logistic regression model. A big part of this improvement came from adding the interaction term instead of just focusing on the natural splines. So, based on these results, we decided to go with the jointly tuned GAM that included the score difference and time remaining interaction for testing in the 2025 season.
+
+We trained the final GAM using all 268,880 observations from the 2023 and 2024 seasons and then put it to the test with 138,367 observations from the 2025 season. The results were pretty solid, with a test log loss of 0.3902, a Brier score of 0.1278, and an accuracy rate of 81.33% when we used a classification threshold of 0.5.
+
+```{r}
+knitr::kable(read.delim(text = "Model|Log Loss|Brier Score|Accuracy
+Final GAM|0.3901633|0.1277971|0.8133153", sep = "|", check.names = FALSE, colClasses = "character"), caption = "GAM 2025 test results")
+```
+
+The test log loss came out a bit lower than the average cross-validation log loss of 0.3937, which is a good sign! It indicates that the model managed to perform well with games from a later season and didn’t really show signs of overfitting. With an accuracy of 81.33%, this means the model was able to correctly predict when the team with the ball would win in a pretty impressive number of individual play situations, rather than just guessing the winner before the game started.
+
+To see if the model performed differently based on which down it was, I took a closer look at the log loss, Brier score, and accuracy for each of the four downs during the 2025 test season. Overall, the results were pretty consistent, with log loss between 0.3862 and 0.3918 and accuracy from 81.24% to 81.76%.
+
+```{r}
+knitr::kable(read.delim(text = "Down|Plays|Log loss|Brier score|Accuracy
+1|59761|0.3902780|0.1278880|0.8124195
+2|38806|0.3904152|0.1278711|0.8133021
+3|25324|0.3917880|0.1283093|0.8130232
+4|14476|0.3861722|0.1263277|0.8175601", sep = "|", check.names = FALSE, colClasses = "character"), caption = "GAM performance by down")
+```
+
+When looking at the performance of different downs, fourth down stood out as the best across all three evaluation metrics we checked. Third down, on the other hand, had the highest log loss and Brier score, which isn't great. But honestly, the differences between the downs weren't that huge. One thing to keep in mind is that there were a lot fewer fourth down situations to analyze, so they might reflect a different set of game circumstances. For instance, teams on fourth down are usually in pretty critical moments, making the outcomes a bit easier to predict. Overall, though, it seems like the GAM did a solid job of keeping its predictive performance consistent across all four downs.
+
+We also took a look at the calibration plot to see how well the predicted win probabilities aligned with the actual win rates during the 2025 test season. If the model were perfectly calibrated, all the dots would line up perfectly with the 45-degree reference line, which means that the average predicted probability matches up with what actually happened in terms of wins.
+
+```{r, fig.cap="Final GAM calibration, 2025", out.width="70%"}
+
+```
+
+The calibration plot shows that the GAM's predicted win probabilities generally matched the observed win rates, with all ten probability groups falling close to the reference line. The largest noticeable deviation occurred in the 20–30% predicted probability group, where the average predicted win probability was approximately 24.9%, compared to an observed win rate of 27.5%. The model also slightly overestimated win probability in the 80–90% group. However, none of the probability groups differed from their observed win rates by more than three percentage points. Overall, there was no clear pattern of consistent overestimation or underestimation, suggesting that the GAM produced reasonably well-calibrated win probabilities.
+
+## Neural Network (Daniel)
+
+The four tuning combinations performed very similarly. The best was 3 hidden units with a weight decay of 0.1, which had a mean cross-validation log loss of 0.4082. The spread across all four combinations was only 0.0019. Decay 0.1 did slightly better than 0.01 at both network sizes, but tuning clearly made little difference. Removing pregame Elo raised the best cross-validation log loss from 0.4082 to 0.4226, about 3.5% worse, so Elo was an important predictor.
+
+```{r}
+knitr::kable(read.delim(text = "Hidden units|Decay|CV log loss (with Elo)|CV log loss (no Elo)
+3|0.01|0.4087|0.4234
+5|0.01|0.4098|0.4233
+3|0.1|0.4082|0.4226
+5|0.1|0.4101|0.4226", sep = "|", check.names = FALSE, colClasses = "character"), caption = "Neural network tuning")
+```
+
+I fit the final model, averaging 5 networks, on all 242,639 plays from 2023–2024 and tested it on 129,876 plays from 2025. It achieved a test log loss of 0.3933, a Brier score of 0.1291, and an accuracy of 80.91% at a threshold of 0.5. The test log loss was lower than the cross-validation log loss of 0.4082, which suggests the model did not overfit and generalized to a later season. Accuracy describes individual play situations rather than predictions made before each game.
+
+Performance was consistent across downs. Log loss ranged from 0.3906 on fourth down to 0.3950 on first down, and accuracy ranged from 80.78% to 81.28%. Fourth down had the best log loss, Brier score, and accuracy, and first down the worst. Fourth down also had the fewest plays (13,580) and first down the most (56,140), so the differences are small and may reflect differences in the game situations on each down.
+
+```{r}
+knitr::kable(read.delim(text = "Down|Test plays|CV log loss|Test log loss|Brier|Accuracy
+1st|56,140|n/a|0.3950|0.1296|0.8078
+2nd|36,421|n/a|0.3922|0.1288|0.8088
+3rd|23,735|n/a|0.3928|0.1289|0.8102
+4th|13,580|n/a|0.3906|0.1283|0.8128
+Overall|129,876|0.4082|0.3933|0.1291|0.8091", sep = "|", check.names = FALSE, colClasses = "character"), caption = "Neural network performance by down")
+```
+
+The calibration plot shows that the predicted win probabilities closely matched the observed win rates across all ten probability groups, with points following the diagonal line and no consistent overestimation or underestimation.
+
+```{r, fig.cap="Neural network calibration, 2025", out.width="70%"}
+
+```
+
+## Logistic Regression (Andreas)
+
+The expanded logistic regression performed better than the basic model in all five cross-validation folds. Average validation log loss decreased from 0.4475 to 0.3945, an improvement of approximately 11.9%. Based on these results, we selected the expanded model for testing on the 2025 season.
+
+```{r}
+knitr::kable(read.delim(text = "Fold|Basic log loss|Expanded log loss
+1|0.4654|0.4037
+2|0.4399|0.3993
+3|0.4545|0.4170
+4|0.4285|0.3746
+5|0.4493|0.3777
+Average|0.4475|0.3945", sep = "|", check.names = FALSE, colClasses = "character"), caption = "Logistic regression cross-validation")
+```
+
+```{r, fig.cap="Logistic regression cross-validation performance", out.width="70%"}
+
+```
+
+The selected model achieved a test log loss of 0.3895, a Brier score of 0.1277, and accuracy of 81.36% using a 0.5 threshold. This accuracy represents predictions across individual play situations, rather than predictions made before each game. The test log loss was close to the cross-validation result, suggesting consistent predictive performance on the held-out season.
+
+```{r}
+knitr::kable(read.delim(text = "Model|Log loss|Brier score|Accuracy
+Expanded logistic regression|0.3895|0.1277|81.36%", sep = "|", check.names = FALSE, colClasses = "character"), caption = "Logistic regression performance on the 2025 test season")
+```
+
+The calibration plot showed that average predicted win probabilities generally matched observed win rates across probability groups. Although some deviations were present, the points followed the diagonal reference line reasonably closely.
+
+```{r, fig.cap="Logistic regression calibration, 2025", out.width="70%"}
+
+```
+
+Performance was similar across all four downs. Log loss was 0.3895 for first down, 0.3898 for second down, 0.3909 for third down, and 0.3859 for fourth down. Accuracy ranged from 81.25% to 81.67%. Fourth down had the lowest log loss, but the differences were small and may reflect differences in the game situations represented on each down.
+
+```{r}
+knitr::kable(read.delim(text = "Down|Plays|Log loss|Brier score|Accuracy
+1|59761|0.3895|0.1278|81.25%
+2|38806|0.3898|0.1278|81.39%
+3|25324|0.3909|0.1282|81.43%
+4|14476|0.3859|0.1264|81.67%", sep = "|", check.names = FALSE, colClasses = "character"), caption = "Logistic regression performance by down")
+```
+
+```{r, fig.cap="2025 test performance by down", out.width="70%"}
+
+```
+
+## XGBoost (Gavin)
+
+This section reports the findings from the XGBoost model. It is separated in four parts: selecting the predictor set using 5-fold cross validation and analyzing the held out predictors, evaluating the final model on the held out 2025 season, comparing performance across downs, and analyzing the calibration plot.
+
+Model Selection: The table shows the chosen parameters for each of the six predictor sets
+
+```{r}
+knitr::kable(read.delim(text = "Model|Trees|min_n|Tree depth|n|Std. error|Mean log loss
+No Receive 2nd Half|100|30|5|5|0.0073882|0.3986919
+Full Model|100|30|5|5|0.0088555|0.3996140
+No TM|100|30|5|5|0.0085669|0.3997870
+No Home|100|30|5|5|0.0085843|0.4016830
+No ELO|100|30|5|5|0.0078177|0.4360893
+Simple Model|100|30|5|5|0.0065868|0.4417031", sep = "|", check.names = FALSE, colClasses = "character"), caption = "XGBoost cross-validation by predictor set")
+```
+
+The model that had the lowest cross validation mean log-loss was the predictor set that used the full model, but excluded the predictor that was an indicator of whether the team in possession of the ball received the ball at the start of the second half. Therefore, this predictor set was used as the final model and was evaluated on the held out 2025 season. However, the top three predictor sets had a cross validation mean log-loss within 0.0011 of each other, which is lower than each of their respected standard errors. This means either one of these three models could have finished first or last. This tells us that removing the second half kickoff indicator or removing timeout variables made little to no difference to the model’s predictions. Removing the predictor indicating whether the team in possession of the ball was the home team, increased the cross validation mean log-loss slightly to 0.4017. Removing pregame elo difference had the largest effect, as the full model had a cross validation mean log loss of 0.3996, and the predictor set without the home indicator had a cross validation mean log loss of 0.436. This tells us that elo difference is an extremely important predictor when estimating the team in possession of the ball’s win probability. The simple model performed the worst, with a cross validation mean log loss of 0.4417031. Each one of the predictor sets selected the same tuning parameters: 100 trees, minimum node size of 30, and a maximum depth of 5. These values were either the highest or lowest value in the range tuned on, so they may not be the optimal values for the parameters.
+
+### Testing
+
+```{r}
+knitr::kable(read.delim(text = "Metric|Estimate
+mn_log_loss|0.3914246
+brier_class|0.1281279
+accuracy|0.8107949", sep = "|", check.names = FALSE, colClasses = "character"), caption = "XGBoost 2025 test results")
+```
+
+Evaluating the final model on the held out 2025 season, it achieved a mean log-loss of 0.3914, a brier score of 0.128, and an accuracy of 81.08% at a 0.5 threshold. The test mean log-loss score of 0.3914 was close to the training cross validation mean log-loss of 0.3986919. This gives evidence of not overfitting our model on the training set.
+
+### By-Down Analysis
+
+```{r}
+knitr::kable(read.delim(text = "Down|Log loss|Brier score|Accuracy
+1|0.3917455|0.1283194|0.8103752
+2|0.3916714|0.1282017|0.8105285
+3|0.3918788|0.1282892|0.8117541
+4|0.3886343|0.1268534|0.8115633", sep = "|", check.names = FALSE, colClasses = "character"), caption = "XGBoost performance by down")
+```
+
+The XGBoost model’s performance was similar across all four downs. First down and second down mean log-loss, brier score, and accuracy were nearly identical. Fourth down had the lowest mean log-loss (0.3886343) and brier score (0.1268534), about 0.003 and 0.0014 lower in comparison to first down, which performed the worst in these metrics. Third down had the highest accuracy of 81.17541%, which was only about 0.128% higher than first down, which performed the worst. It is worth noting that first downs have the highest number of observations and fourth down has the lowest number of observations. Overall, the XGBoost model did not have any noticeable performance changes across all four downs.
+
+### Calibration
+
+```{r, fig.cap="XGBoost calibration, 2025 test season", out.width="70%"}
+knitr::include_graphics("figures/xgb_calibration.png")
+```
+
+The calibration plot from the XGBoost model on the held out 2025 season shows that all binned points closely follow the 45-degree line of perfect calibration. This tells us that within each bin the average predicted win probability closely matches the observed win rate. Small deviations from the 45-degree line occur primarily in the lower to middle range of the plot, where bins are slightly above the lines or slightly below. Since there are no large deviations from the line, our model does not systematically overestimate or underestimate win probability. This gives us additional confidence in our XGBoost ability to predict the win probability of a team in possession of the ball on a given play.
+
+<!-- TODO: Add game examples from all models. -->
+
+# Conclusion
+
+Overall, our results show that in-game win probability in college football can be estimated reliably with several modeling approaches. In the 2025 test season, the expanded logistic regression (log loss 0.3895, accuracy 81.36%) and the GAM (log loss 0.3902, accuracy 81.33%) performed almost identically, and XGBoost was similarly competitive. The neural network had the weakest test scores, but was still very close to all fo the other models. The models were generally well calibrated, and performance was largely consistent across all four downs. Added flexibility did not necessarily improve predictions: in the GAM, accounting for how score difference interacts with time remaining mattered more than tuning the splines. This suggests that a simple, interpretable model with well-chosen predictors and meaningful interactions may be as effective as a more complex one. However, because the differences between models are small, they should be evaluated on the same test observations before any one is declared the best.
+
+We recommend the expanded logistic regression. It performs as well as the others, is the simplest model, and has coefficients that show how each game-state variable relates to the log-odds of winning, which matters for coaches and broadcasters who need to explain the number.
+
+# Limitations and Future Work
+
+Models should be re-evaluated on identical test plays and predictors, ideally with a game-level bootstrap to test whether differences are meaningful. Run time limited tuning and led us to use 2023–2025 rather than 2021–2025. The best XGBoost parameters, and the GAM’s 10 degrees of freedom for distance, sat at the edge of the ranges searched. The neural network used one hidden layer of 3 or 5 units. The data lack weather and in-game injury information. Accuracy figures describe individual play situations, not pregame winner predictions.
+
+# References
+
+- <https://medium.com/@zukiewicz.piotr/estimating-nba-in-game-win-probability-with-a-not-so-deep-neural-network-f6731a2e0ea9>
+- <https://casrai.org/guides/calibration-plots-for-prediction-models>
