@@ -13,6 +13,217 @@ header-includes:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.align = "center", fig.pos = "H")
 ```
+```{r, eval=FALSE}
+
+install.packages(
+  c("tidymodels", "xgboost", "cfbfastR", "dplyr", "purrr", "tidyr",
+    "ggplot2", "kableExtra"))
+```
+
+
+```{r}
+library(kableExtra)
+library(cfbfastR)
+library(dplyr)
+library(purrr)
+library(tidyr)
+library(ggplot2)
+library(tidymodels)
+library(xgboost)
+```
+
+```{r}
+#Getting data
+
+pbp_raw <- map_dfr(2023:2025, function(yr) {
+  message("Loading ", yr)
+  load_cfb_pbp(seasons = yr) %>%
+    filter(home_team_division == "fbs", away_team_division == "fbs")
+})
+
+```
+
+```{r}
+
+
+#Loading data and making variables for xgBoost
+
+
+pbp <- pbp_raw %>%
+  mutate(
+    home_score_now = if_else(pos_team == home, pos_team_score, def_pos_team_score),
+    away_score_now = if_else(pos_team == home, def_pos_team_score, pos_team_score)
+  )
+
+game_winner <- pbp %>%
+  group_by(game_id) %>%
+  arrange(period, desc(TimeSecsRem), .by_group = TRUE) %>%
+  summarise(home_final = last(home_score_now),
+            away_final = last(away_score_now), .groups = "drop") %>%
+  mutate(home_win = as.integer(home_final > away_final))
+
+pbp <- pbp %>%
+  inner_join(select(game_winner, game_id, home_win), by = "game_id") %>%
+  mutate(pos_team_win = if_else(pos_team == home, home_win, 1L - home_win))
+
+#A bunch of variables that I created from summer research
+wp1_data <- pbp %>%
+  mutate(
+    half           = if_else(period <= 2, 1L, 2L),
+    game_secs_rem  = if_else(half == 1, TimeSecsRem + 1800, TimeSecsRem),
+    game_secs_rem  = if_else(period > 4, 0, game_secs_rem),   
+    pos_score_diff = pos_team_score - def_pos_team_score,
+    pos_elo  = if_else(pos_team == home, home_team_pregame_elo, away_team_pregame_elo),
+    def_elo  = if_else(pos_team == home, away_team_pregame_elo, home_team_pregame_elo),
+    elo_diff = pos_elo - def_elo,
+    is_home  = as.integer(pos_team == home),
+    offense_tm =  pos_team_timeouts_rem_before,
+    defense_tm = def_pos_team_timeouts_rem_before,
+    recieves_2H = as.integer(pos_team_receives_2H_kickoff)
+  ) %>%
+  filter(down %in% 1:4, !is.na(pos_team_win), !is.na(yards_to_goal), !is.na(distance), distance > 0)
+
+
+#Simple features looking at score difference, down, and amount of time left in game
+wp1_feats_1 <- c("down","pos_score_diff", "game_secs_rem")
+
+
+#Incorporating majority of game-state variables in data set that don't have crossover
+wp1_feats_2 <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home", "elo_diff",
+               "offense_tm", "defense_tm","recieves_2H")
+
+#Does team strength matter?
+wp1_no_elo <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home",
+               "offense_tm", "defense_tm","recieves_2H")
+
+#Do timeouts matter?
+wp1_no_tm <-  c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home", "recieves_2H", "elo_diff")
+
+#Does home field help?
+wp1_no_home <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "elo_diff",
+               "offense_tm", "defense_tm","recieves_2H")
+
+#Does receiving after half help?
+wp1_no_rec <- c("down", "pos_score_diff", "game_secs_rem",
+               "yards_to_goal", "distance", "is_home", "elo_diff",
+               "offense_tm", "defense_tm")
+```
+
+
+```{r}
+df <- wp1_data %>%
+  select(game_id,year, pos_team_win, all_of(wp1_feats_2)) %>%
+  mutate(pos_team_win = factor(pos_team_win, levels = c("0", "1")))
+
+#TRAIN AND TEST Seperated by seasons so doesn't leak answers to data or patterns from a season
+#random game based splits of data and 5 fold cross validation for tuning
+set.seed(123)
+train <- df %>% filter(year <= 2024)
+test  <- df %>% filter(year == 2025)
+fold <- group_vfold_cv(train, group = game_id, v = 5)
+
+
+
+#Model Spec
+#Had to look up this nthread to speed run time going to save output 
+spec <- boost_tree(trees = tune(), tree_depth = tune(), learn_rate = 0.1,
+  min_n = tune(), sample_size = 0.8) %>%
+  set_engine("xgboost", nthread = parallel::detectCores()) %>%
+  set_mode("classification")
+
+
+
+#Workflow
+
+Tuning_mult_feats <- function(feats, label){
+  rec <- recipe(reformulate(feats, response = "pos_team_win"), data = train)
+  
+  wf <- workflow() %>%
+  add_recipe(rec) %>%
+  add_model(spec)
+  
+  cv_tune <- tune_grid(wf, resamples = fold, grid = tune_table, metrics = metric_set(mn_log_loss))
+
+  
+  show_best(cv_tune, metric = "mn_log_loss", n = 1) %>%
+    mutate(model = label)
+
+  
+}
+
+
+#had to look up this crossing function
+tune_table <- crossing(
+  trees = c(100, 250, 500),
+  tree_depth = c(5, 7),
+  min_n = c(10, 30)
+)
+
+set.seed(123)
+simple <- Tuning_mult_feats(wp1_feats_1, label = "Simple Model")
+
+
+set.seed(123)
+full <- Tuning_mult_feats(wp1_feats_2, label = "Full Model")
+
+
+set.seed(123)
+no_elo <- Tuning_mult_feats(wp1_no_elo, label = "No ELO")
+
+
+set.seed(123)
+no_tm <- Tuning_mult_feats(wp1_no_tm, label = "No TM")
+
+set.seed(123)
+no_home <- Tuning_mult_feats(wp1_no_home, label = "No Home")
+
+set.seed(123)
+no_rec <- Tuning_mult_feats(wp1_no_rec, label = "No Receive 2nd Half")
+
+```
+
+```{r}
+CV_results <- bind_rows(
+  simple, full, no_elo, no_tm, no_home, no_rec
+)
+
+CV_results %>%
+  arrange(mean) %>%
+  select(model, trees, min_n, tree_depth, mean, std_err) %>%
+  kable(digits = 4, caption = "XGBoost Best Tuning Parameters and 5-Fold CV Log-loss By Predictor Set",
+        col.names = c("Predictor Set", "Trees", "Minimum Node Size", "Tree Depth", "CV Log-loss", "Standard Error"))
+```
+
+
+
+
+```{r}
+preds_1 <- predict(final_wf, new_data = test, type = "prob")
+
+```
+
+
+
+```{r}
+#Calibration Plot
+ preds %>%
+  mutate(bin = ntile(.pred_1, 10)) %>%
+  group_by(bin) %>%
+  summarise(pred_wp = mean(.pred_1), actual_wp = mean(pos_team_win == "1"), .groups = "drop") %>%
+  ggplot(aes(pred_wp, actual_wp)) +
+  geom_abline(linetype = 2) + geom_point() + geom_line() +
+  coord_equal(xlim = c(0,1), ylim = c(0,1)) +
+  labs(x = "Predicted Win Probability", y = "Observed Win Rate",
+       title ="XGBoost WP Calibration (2025 Test Season)") +
+  theme_bw()
+```
+
+
+
 
 Topic: Using the cfbfastR data set which contains play-by-play college football games, which statistical models perform best when predicting a teams in game winning probability, and does performance of these models differ by down?
 
@@ -180,32 +391,111 @@ This section reports the findings from the XGBoost model. It is separated in fou
 
 Model Selection: The table shows the chosen parameters for each of the six predictor sets
 
-```{r}
 
+```{r}
+CV_results <- bind_rows(
+  simple, full, no_elo, no_tm, no_home, no_rec
+)
+
+CV_results %>%
+  arrange(mean) %>%
+  select(model, trees, min_n, tree_depth, mean, std_err) %>%
+  kable(digits = 4, caption = "XGBoost Best Tuning Parameters and 5-Fold CV Log-loss By Predictor Set",
+        col.names = c("Predictor Set", "Trees", "Minimum Node Size", "Tree Depth", "CV Log-loss", "Standard Error"))
 ```
+
 
 The model that had the lowest cross validation mean log-loss was the predictor set that used the full model, but excluded the predictor that was an indicator of whether the team in possession of the ball received the ball at the start of the second half. Therefore, this predictor set was used as the final model and was evaluated on the held out 2025 season. However, the top three predictor sets had a cross validation mean log-loss within 0.0011 of each other, which is lower than each of their respected standard errors. This means either one of these three models could have finished first or last. This tells us that removing the second half kickoff indicator or removing timeout variables made little to no difference to the model’s predictions. Removing the predictor indicating whether the team in possession of the ball was the home team, increased the cross validation mean log-loss slightly to 0.4017. Removing pregame elo difference had the largest effect, as the full model had a cross validation mean log loss of 0.3996, and the predictor set without the home indicator had a cross validation mean log loss of 0.436. This tells us that elo difference is an extremely important predictor when estimating the team in possession of the ball’s win probability. The simple model performed the worst, with a cross validation mean log loss of 0.4417031. Each one of the predictor sets selected the same tuning parameters: 100 trees, minimum node size of 30, and a maximum depth of 5. These values were either the highest or lowest value in the range tuned on, so they may not be the optimal values for the parameters.
 
 ### Testing
 
+
 ```{r}
+#Fitting best model on training data and testing it on test data
+
+set.seed(123)
+final_rec <- recipe(reformulate(wp1_no_rec, response = "pos_team_win"), data = train)
+best_model <- CV_results %>%
+  arrange(mean)%>%
+  slice(1)
+
+final_spec <- boost_tree(trees = best_model$trees,
+  tree_depth = best_model$tree_depth, learn_rate = 0.1,
+  min_n = best_model$min_n, sample_size = 0.8) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+
+
+final_wf <- workflow() %>%
+  add_model(final_spec) %>%
+  add_recipe(final_rec) %>%
+  fit(data = train)
+
+
+preds <- augment(final_wf, new_data = test)
+
+
+test_tbl <- bind_rows(mn_log_loss(data = preds, truth = pos_team_win, .pred_0),
+                      brier_class(data = preds, truth = pos_team_win, .pred_0),
+                      accuracy(data = preds, truth = pos_team_win, estimate = .pred_class)) %>%
+  select(.metric, .estimate) %>%
+  mutate(.metric = c("Log-loss", "Brier Score", "Accuracy"))%>%
+  kable(digits = 4, caption = "XGBoost Test Performance on 2025 Held Out Season",
+        col.names = c("Metric", "Estimate"))
+
+
+test_tbl
 
 ```
+
 
 Evaluating the final model on the held out 2025 season, it achieved a mean log-loss of 0.3914, a brier score of 0.128, and an accuracy of 81.08% at a 0.5 threshold. The test mean log-loss score of 0.3914 was close to the training cross validation mean log-loss of 0.3986919. This gives evidence of not overfitting our model on the training set.
 
 ### By-Down Analysis
 
-```{r}
 
+```{r}
+#By down analysis
+
+loss <- preds %>%
+  group_by(down) %>%
+  mn_log_loss(truth = pos_team_win, .pred_0)
+
+brier <- preds %>%
+  group_by(down) %>%
+  brier_class(truth = pos_team_win, .pred_0)
+
+
+accuracy <- preds %>%
+  group_by(down) %>%
+  accuracy(truth = pos_team_win, estimate = .pred_class)
+
+
+fourth_tbl <- bind_rows(loss, brier, accuracy)%>%
+  select(down, .metric, .estimate)%>%
+  pivot_wider(names_from = .metric, values_from = .estimate)%>%
+  kable(digits = 4, col.names = c("Down", "Log-loss", "Brier Score", "Accuracy"),
+        caption = "XGBoost Test Performance by Down on 2025 Held Out Season")
+fourth_tbl
 ```
+
 
 The XGBoost model’s performance was similar across all four downs. First down and second down mean log-loss, brier score, and accuracy were nearly identical. Fourth down had the lowest mean log-loss (0.3886343) and brier score (0.1268534), about 0.003 and 0.0014 lower in comparison to first down, which performed the worst in these metrics. Third down had the highest accuracy of 81.17541%, which was only about 0.128% higher than first down, which performed the worst. It is worth noting that first downs have the highest number of observations and fourth down has the lowest number of observations. Overall, the XGBoost model did not have any noticeable performance changes across all four downs.
 
 ### Calibration
 
 ```{r}
-
+#Calibration Plot
+ preds %>%
+  mutate(bin = ntile(.pred_1, 10)) %>%
+  group_by(bin) %>%
+  summarise(pred_wp = mean(.pred_1), actual_wp = mean(pos_team_win == "1"), .groups = "drop") %>%
+  ggplot(aes(pred_wp, actual_wp)) +
+  geom_abline(linetype = 2) + geom_point() + geom_line() +
+  coord_equal(xlim = c(0,1), ylim = c(0,1)) +
+  labs(x = "Predicted Win Probability", y = "Observed Win Rate",
+       title ="XGBoost WP Calibration (2025 Test Season)") +
+  theme_bw()
 ```
 
 The calibration plot from the XGBoost model on the held out 2025 season shows that all binned points closely follow the 45-degree line of perfect calibration. This tells us that within each bin the average predicted win probability closely matches the observed win rate. Small deviations from the 45-degree line occur primarily in the lower to middle range of the plot, where bins are slightly above the lines or slightly below. Since there are no large deviations from the line, our model does not systematically overestimate or underestimate win probability. This gives us additional confidence in our XGBoost ability to predict the win probability of a team in possession of the ball on a given play.
