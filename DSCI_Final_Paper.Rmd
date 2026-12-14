@@ -336,15 +336,7 @@ gam_all_spline_comparison <- bind_rows(
 ) %>%
   arrange(Log_Loss)
 ```
----
-title: "College Football Win Probability - Logistic Regression"
-author: "Andreas Anastassiades"
-date: "2026-12-09"
-output:
-  pdf_document: default
-  html_document: default
-  word_document: default
----
+
 
 ```{r prepare-logistic-data}
 # Data for logistic regression
