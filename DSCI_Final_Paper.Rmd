@@ -4,7 +4,7 @@ author: "Gavin Cooper, Daniel Lucas, Andreas Anastassiades, Joel Trutwin"
 date: "`r Sys.Date()`"
 output:
   pdf_document:
-    toc: true
+    toc: false
     latex_engine: xelatex
 header-includes:
   - \usepackage{float}
