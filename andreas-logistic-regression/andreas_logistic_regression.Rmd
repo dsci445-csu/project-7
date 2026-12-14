@@ -2,14 +2,20 @@
 title: "College Football Win Probability - Logistic Regression"
 author: "Andreas Anastassiades"
 date: "2026-12-09"
-output: html_document
+output:
+  pdf_document: default
+  html_document: default
+  word_document: default
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_chunk$set(
+  echo = FALSE, message = FALSE, fig.align = "center"
+)
 ```
 
 ## R Markdown
+
 ```{r install-packages, eval=FALSE}
 options(
   repos = c(CRAN = "https://packagemanager.posit.co/cran/__linux__/jammy/latest"),
@@ -18,6 +24,7 @@ options(
 )
 install.packages(c("xgboost", "cfbfastR", "tidymodels", "stringr"))
 ```
+
 ```{r}
 library(cfbfastR)
 library(dplyr)
@@ -28,8 +35,10 @@ library(ggplot2)
 library(tidymodels)
 library(xgboost)
 ```
+
 ## Shared team data loading and preparation
-```{r shared-data-preparation, eval=FALSE} 
+
+```{r shared-data-preparation, eval=FALSE}
 pbp_raw <- map_dfr(2023:2025, function(yr) {
   message("Loading ", yr)
   load_cfb_pbp(seasons = yr) %>%
@@ -75,7 +84,6 @@ wp1_data <- pbp %>%
   filter(down %in% 1:4, !is.na(pos_team_win), !is.na(yards_to_goal), !is.na(distance), distance > 0)
 ```
 
-
 ```{r prepare-logistic-data, eval=FALSE}
 # Data for logistic regression
 logistic_data <- wp1_data %>%
@@ -100,6 +108,7 @@ nrow(logistic_test)
 table(logistic_train$pos_team_win)
 table(logistic_test$pos_team_win)
 ```
+
 ```{r}
 # Free memory after crreating the training and test datasets
 rm(list = intersect(
@@ -107,6 +116,7 @@ rm(list = intersect(
 ))
 gc()
 ```
+
 ```{r load-prepared-data}
 prepared <- readRDS("logistic_data_prepared.rds")
 logistic_train <- prepared$train
@@ -123,7 +133,6 @@ logistic_basic <- glm(
 summary(logistic_basic)
 ```
 
-
 ```{r}
 # Expanded logistic regression
 logistic_full <- glm(
@@ -131,9 +140,7 @@ logistic_full <- glm(
 )
 summary(logistic_full)
 ```
-
-
-```{r logistic-cv, cache=TRUE}
+```{r logistic-cv, cache=TRUE, results='hide'}
 # Using same log-loss measure as Gavin
 log_loss <- function(actual, predicted) {
   yardstick::mn_log_loss_vec(
@@ -191,6 +198,41 @@ saveRDS(cv_results, "logistic_cv_results.rds")
 ```
 
 
+```{r}
+cv_table <- data.frame(
+  Fold = c(as.character(cv_results$fold), "Average"),
+  Basic = c(cv_results$basic, mean(cv_results$basic)),
+  Expanded = c(cv_results$expanded, mean(cv_results$expanded))
+)
+
+knitr::kable(
+  cv_table,
+  digits = 4,
+  col.names = c("Fold", "Basic log loss", "Expanded log loss"),
+  caption = "Five-fold cross-validation results for logistic regression"
+)
+```
+The expanded logistic regression achieved lower log loss than the basic model in all five cross-validation folds. Average validation log loss decreased from 0.4475 to 0.3945, a relative reduction of approximately 11.9%. Therefore, we selected the expanded model for evaluation on the held-out 2025 season.
+
+```{r}
+test_results <- data.frame(
+  Model = "Expanded logistic regression",
+  'Log loss' = 0.3895,
+  'Brier score' = 0.1277,
+  Accuracy = "81.36%",
+  check.names = FALSE
+)
+
+knitr::kable(
+  test_results,
+  digits = 4, 
+  caption = "Logistic regression performance on the 2025 test season."
+)
+```
+The selected model achieved a test log loss of 0.3895, a Brier score of 0.1277, and an accuracy of 81.36% using a classification threshold of 0.5. Accuracy was calculated across individual play situations. Test log loss was close to the cross-validation average pf 0.3945, suggesting consistent predictive performance on the held-out season.
+
+
+
 
 ```{r}
 # Predict win probabilities on the 2025 test data
@@ -209,11 +251,15 @@ logistic_test_results <- data.frame(
     (logistic_test_prob >= 0.5) == logistic_test$pos_team_win
   )
 )
-logistic_test_results
+knitr::kable(
+  logistic_test_results,
+  digits = 4, 
+  col.names = c("Log loss", "Brier score", "Accuracy"),
+  caption = "Expanded logistic regression test results"
+)
 ```
 
-
-```{r}
+```{r logistic-calibration, echo=FALSE, fig.width=6, fig.height=5, fig.cap="Calibration of logistic regression predictions on the 2025 test season."}
 # Store our test predictions
 logistic_evaluation <- logistic_test %>%
   mutate(predicted_prob = logistic_test_prob)
@@ -244,8 +290,18 @@ logistic_by_down <- logistic_evaluation %>%
   summarise(
     plays = n(), log_loss = log_loss(pos_team_win, predicted_prob), brier_score = mean((predicted_prob - pos_team_win)^2), accuracy = mean((predicted_prob >= 0.5) == pos_team_win), .groups = "drop"
   )
-logistic_by_down
+knitr::kable(
+  logistic_by_down %>%
+    mutate(accuracy = paste0(round(100 * accuracy, 2), "%")),
+  digits = 4,
+  col.names = c("Down", "Plays", "Log loss", "Brier score", "Accuracy"),
+  caption = "Logistic regression performance by down on the 2025 test season."
+)
 ```
+Average predicted win probabilities generally matched observed win rates across probability groups. The calibration points followed the diagonal reference line closely, suggesting that the model was reasonably well calibrated on the 2025 test data.
+Performance was similar across all four downs. Log loss ranged from 0.3859 on the fourth down to 0.3909 on third down, while accuracy ranged from 81.25% to 81.67%. Fourth down had the lowest log loss, although the differences were small and may reflect in the game situations represented on each down.
+
+
 ```{r}
 cv_plot_data <- tidyr::pivot_longer(
   cv_results,
@@ -269,6 +325,7 @@ ggplot(cv_plot_data, aes(fold, log_loss, color = model)) +
        color = "Model") +
   theme_minimal(base_size = 12)
 ```
+
 The expanded model achieved lower validation log loss in all five folds. Average log loss decreased from 0.4475 to 0.3945 (11.9% improvement), and therefore supporting its selection for evaluation on the 2025 test data.
 
 ```{r}
