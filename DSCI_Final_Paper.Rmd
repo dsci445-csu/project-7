@@ -488,6 +488,38 @@ We recommend the expanded logistic regression. It performs as well as the others
 Models should be re-evaluated on identical test plays and predictors, ideally with a game-level bootstrap to test whether differences are meaningful. Run time limited tuning and led us to use 2023–2025 rather than 2021–2025. The best XGBoost parameters, and the GAM’s 10 degrees of freedom for distance, sat at the edge of the ranges searched. The neural network used one hidden layer of 3 or 5 units. The data lack weather and in-game injury information. Accuracy figures describe individual play situations, not pregame winner predictions.
 
 # References
+Board, CASRAI Editorial. “Calibration Plot: How to Read Slope & Intercept.” CASRAI, CASRAI, 22 Nov. 2026, casrai.org/guides/calibration-plots-for-prediction-models.
+Baldwin, Ben. “nflfastR EP, WP, CP xYAC, and xPass Models.” Open Source Football, 5 Feb. 2021, www.opensourcefootball.com/posts/2020-09-28-nflfastr-ep-wp-and-cp-models/.
+Brill, Ryan S., et al. “Analytics, Have Some Humility: A Statistical View of Fourth-Down Decision Making.” arXiv, version 4, 19 Jan. 2024, arxiv.org/abs/2311.03490v4.
+Brill, Ryan S., et al. “Moving from Machine Learning to Statistics: The Case of Expected Points in American Football.” arXiv, 7 Sept. 2024, arxiv.org/abs/2409.04889v1.
+“Configure XGBoost ‘reg:pseudohubererror’ Objective.” XGBoosting, xgboosting.com/configure-xgboost-regpseudohubererror-objective/. Accessed 22 Oct. 2026.
+DeAntonis, James. Football Analytics: A Hidden Markov Model Approach to Football Season Modeling. 2018. Boston College, honors thesis. www.columbia.edu/~jad2295/Projects/Football%20Analytics.pdf.
+Dembla, Gaurav. “Intuition behind Log-Loss Score | Towards Data Science.” Towards Data Science, 17 Nov. 2020, towardsdatascience.com/intuition-behind-log-loss-score-4e0c9979680a/.
+Estimating NBA In-Game Win Probability with a (Not so) Deep Neural Network, medium.com/@zukiewicz.piotr/estimating-nba-in-game-win-probability-with-a-not-so-deep-neural-network-f6731a2e0ea9. Accessed 14 Dec. 2026. 
+“Getting Started with Cfbfastr: College Football Analytics in R.” • cfbfastR, cfbfastr.sportsdataverse.org/articles/intro.html. Accessed 9 Dec. 2026.
+Gilani, Saiem, et al. “CFBFASTR-Package: Cfbfastr: Access College Football Play by Play Data.” RDocumentation, www.rdocumentation.org/packages/cfbfastR/versions/3.0.0/topics/cfbfastR-package. Accessed 9 Dec. 2026.
+Gilani, Saiem, et al. “Getting Started with Cfbfastr: College Football Analytics in R.” • cfbfastR, cfbfastr.sportsdataverse.org/articles/intro.html. Accessed 9 Dec. 2026.
+Gilani, Saiem, et al. Readme, ftp.fau.de/cran/web/packages/cfbfastR/readme/README.html. Accessed 9 Dec. 2026.
+Goldstein-Greenwood, Jacob. “A Brief on Brier Scores.” A Brief on Brier Scores | UVA Library, University of Virginia Library, 15 Feb. 2021, library.virginia.edu/data/articles/a-brief-on-brier-scores.
+“How to Change Colors in Ggplot2 Line Plot in R ?” GeeksforGeeks, GeeksforGeeks, 29 July 2021, www.geeksforgeeks.org/r-language/how-to-change-colors-in-ggplot2-line-plot-in-r/.
+Nazma Sabreen. “Ever Wondered Which Objective Functions Work Well for What Kind of Distribution of Data in Xgboost?” Kaggle, [post date], www.kaggle.com/discussions/questions-and-answers/374893. Accessed 22 Oct. 2026.
+Ouyang, Yan, et al. “Integration of Machine Learning XGBoost and SHAP Models for NBA Game Outcome Prediction and Quantitative Analysis Methodology.” PLOS ONE, vol. 19, no. 7, 2024, article e0307478, https://doi.org/10.1371/journal.pone.0307478.
+Sakib, Nazmus. “Understanding Xgboost Parameters in Depth | by Nazmus Sakib | Medium.” Understanding XGBoost Parameters in Depth, 23 Apr. 2025, medium.com/@nasa.sakib48/understanding-xgboost-parameters-in-depth-d8b58215f840.
+Senthivel, Selvan, et al. “Next Gen Stats Decision Guide: Predicting Fourth-Down Conversion.” AWS Machine Learning Blog, Amazon Web Services, 18 Nov. 2021, aws.amazon.com/blogs/machine-learning/next-gen-stats-decision-guide-predicting-fourth-down-conversion/.
+“Texas 27-17 Texas A&M (Nov 28, 2025) Final Score.” ESPN, ESPN Internet Ventures, www.espn.com/college-football/game/_/gameId/401752792/texas-am-texas. Accessed 9 Dec. 2026.
 
-- <https://medium.com/@zukiewicz.piotr/estimating-nba-in-game-win-probability-with-a-not-so-deep-neural-network-f6731a2e0ea9>
-- <https://casrai.org/guides/calibration-plots-for-prediction-models>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
