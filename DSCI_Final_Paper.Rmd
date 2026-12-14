@@ -194,10 +194,6 @@ preds_1 <- predict(final_wf, new_data = test, type = "prob")
 
 ```
 
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE)
-```
-
 ```{r}
 library(cfbfastR)
 library(dplyr)
