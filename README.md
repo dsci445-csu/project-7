@@ -99,29 +99,6 @@ As a result:
 
 ---
 
-# Caching
-
-The initial render performs all model tuning and can take a significant amount of time.
-
-Subsequent renders are substantially faster because knitr caches intermediate results.
-
-Git-ignored cache directories:
-
-```
-*_cache/
-```
-
-The paper and presentation maintain separate cache directories, so each workflow only needs to be tuned once.
-
-Additionally, the logistic regression analysis writes:
-
-```
-logistic_cv_results.rds
-```
-
-to the project directory.
-
----
 
 # Project Notes
 
