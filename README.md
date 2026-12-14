@@ -9,7 +9,6 @@ Compares logistic regression, GAM, XGBoost, and a neural network for college foo
 | `DSCI_Final_Paper.Rmd` | The paper. Contains all of the analysis code; knits to PDF. |
 | `DSCI_Final_Slides_ioslides.Rmd` | The slides. Reuses the paper's code chunks, so keep both files in the same folder. Knits to HTML. |
 | `LICENSE`, `README.md` | Already in the repo. |
-| `data_snapshot.rds` | Saved play-by-play and schedule data so everyone gets identical results. |
 | `install_packages.R` | One-time package setup. |
 | `render_all.R` | Knits the paper and the slides. |
 | `espn_wp.png` (optional) | Screenshot of ESPN's win probability chart for the last slide. |
