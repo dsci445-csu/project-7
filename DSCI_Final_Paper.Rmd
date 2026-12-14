@@ -186,18 +186,6 @@ no_rec <- Tuning_mult_feats(wp1_no_rec, label = "No Receive 2nd Half")
 
 ```
 
-```{r}
-CV_results <- bind_rows(
-  simple, full, no_elo, no_tm, no_home, no_rec
-)
-
-CV_results %>%
-  arrange(mean) %>%
-  select(model, trees, min_n, tree_depth, mean, std_err) %>%
-  kable(digits = 4, caption = "XGBoost Best Tuning Parameters and 5-Fold CV Log-loss By Predictor Set",
-        col.names = c("Predictor Set", "Trees", "Minimum Node Size", "Tree Depth", "CV Log-loss", "Standard Error"))
-```
-
 
 
 
