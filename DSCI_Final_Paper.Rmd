@@ -37,8 +37,7 @@ if (!file.exists("data_snapshot.rds")) {
   pbp_all <- map_dfr(2023:2025, function(yr) {
     load_cfb_pbp(seasons = yr) %>% select(all_of(cols))
   })
-  schedules <- load_cfb_schedules(2023:2025)
-  saveRDS(list(pbp = pbp_all, schedules = schedules), "data_snapshot.rds")
+  saveRDS(list(pbp = pbp_all), "data_snapshot.rds")
 }
 snapshot <- readRDS("data_snapshot.rds")
 data_id <- unname(tools::md5sum("data_snapshot.rds"))
@@ -358,23 +357,16 @@ lr_by_down <- lr_preds %>%
 ```
 
 ```{r nn-data, include=FALSE}
-nn_games <- snapshot$schedules %>%
-  filter(!is.na(home_points), !is.na(away_points), home_points != away_points) %>%
-  transmute(game_id,
-            sch_home = home_team, sch_away = away_team,
-            sch_home_pts = home_points, sch_away_pts = away_points,
-            home_elo = home_pregame_elo, away_elo = away_pregame_elo) %>%
-  distinct(game_id, .keep_all = TRUE)
-
-nn_plays <- snapshot$pbp %>%
-  inner_join(nn_games, by = "game_id") %>%
-  filter(pos_team == sch_home | pos_team == sch_away) %>%
+# Winner from the final play-by-play score (tied games dropped)
+nn_plays <- pbp %>%
+  inner_join(filter(game_winner, home_final != away_final), by = "game_id") %>%
+  filter(pos_team == home | pos_team == away) %>%
   mutate(
-    is_home    = as.numeric(pos_team == sch_home),
-    win        = as.numeric(if_else(pos_team == sch_home,
-                                    sch_home_pts > sch_away_pts,
-                                    sch_away_pts > sch_home_pts)),
-    elo_diff   = if_else(pos_team == sch_home, home_elo - away_elo, away_elo - home_elo),
+    is_home    = as.numeric(pos_team == home),
+    win        = as.numeric(if_else(pos_team == home, home_win, 1L - home_win)),
+    elo_diff   = if_else(pos_team == home,
+                         home_team_pregame_elo - away_team_pregame_elo,
+                         away_team_pregame_elo - home_team_pregame_elo),
     secs_left  = TimeSecsRem + if_else(period <= 2, 1800, 0),
     score_diff = pos_score_diff_start,
     diff_time  = score_diff * exp(4 * (3600 - secs_left) / 3600),
@@ -600,7 +592,7 @@ The four tuning combinations performed very similarly. The best was 3 hidden uni
 show_tbl(nn_cv, "Neural network tuning", c("Hidden units", "Decay", "CV log loss (with Elo)", "CV log loss (no Elo)"))
 ```
 
-I fit the final model, averaging 5 networks, on all 242,639 plays from 2023–2024 and tested it on 129,876 plays from 2025. It achieved a test log loss of 0.3933, a Brier score of 0.1291, and an accuracy of 80.91% at a threshold of 0.5. The test log loss was lower than the cross-validation log loss of 0.4082, which suggests the model did not overfit and generalized to a later season. Accuracy describes individual play situations rather than predictions made before each game.
+I fit the final model, averaging 5 networks, on all `r format(nrow(nn_train), big.mark = ",")` plays from 2023–2024 and tested it on `r format(nrow(nn_test), big.mark = ",")` plays from 2025. It achieved a test log loss of 0.3933, a Brier score of 0.1291, and an accuracy of 80.91% at a threshold of 0.5. The test log loss was lower than the cross-validation log loss of 0.4082, which suggests the model did not overfit and generalized to a later season. Accuracy describes individual play situations rather than predictions made before each game.
 
 Performance was consistent across downs. Log loss ranged from 0.3906 on fourth down to 0.3950 on first down, and accuracy ranged from 80.78% to 81.28%. Fourth down had the best log loss, Brier score, and accuracy, and first down the worst. Fourth down also had the fewest plays (13,580) and first down the most (56,140), so the differences are small and may reflect differences in the game situations on each down.
 
@@ -783,6 +775,4 @@ Ouyang, Yan, et al. “Integration of Machine Learning XGBoost and SHAP Models f
 Sakib, Nazmus. “Understanding Xgboost Parameters in Depth | by Nazmus Sakib | Medium.” Understanding XGBoost Parameters in Depth, 23 Apr. 2025, medium.com/@nasa.sakib48/understanding-xgboost-parameters-in-depth-d8b58215f840.
 Senthivel, Selvan, et al. “Next Gen Stats Decision Guide: Predicting Fourth-Down Conversion.” AWS Machine Learning Blog, Amazon Web Services, 18 Nov. 2021, aws.amazon.com/blogs/machine-learning/next-gen-stats-decision-guide-predicting-fourth-down-conversion/.
 “Texas 27-17 Texas A&M (Nov 28, 2025) Final Score.” ESPN, ESPN Internet Ventures, www.espn.com/college-football/game/_/gameId/401752792/texas-am-texas. Accessed 9 Dec. 2026.
-
-
 
