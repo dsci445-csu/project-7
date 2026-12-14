@@ -11,7 +11,7 @@ Compares logistic regression, GAM, XGBoost, and a neural network for college foo
 | `LICENSE`, `README.md` | Already in the repo. |
 | `install_packages.R` | One-time package setup. |
 | `render_all.R` | Knits the paper and the slides. |
-| `espn_wp.png` (optional) | Screenshot of ESPN's win probability chart for the last slide. |
+| `espn_wp.png`  | Screenshot of ESPN's win probability chart for the last slide. |
 
 ## How to run
 1. Clone the repo and open the folder in R or RStudio (working directory = repo root).
