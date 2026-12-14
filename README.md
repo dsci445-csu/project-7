@@ -14,7 +14,7 @@ Compares logistic regression, GAM, XGBoost, and a neural network for college foo
 | `espn_wp.png`  | Screenshot of ESPN's win probability chart for the last slide. |
 
 ## How to run
-1. Clone the repo and open the folder in R or RStudio (working directory = repo root).
+1. Clone the repo and open the folder in R.
 2. `source("install_packages.R")`
 3. `source("render_all.R")`
 
@@ -33,3 +33,4 @@ internet; the slides need a connection for the two formulas to render.
   individual working files. The paper and the slides do not use them.
 - The slides need these labeled chunks in `DSCI_Final_Paper.Rmd`: packages, download-data, shared-data, xgb-cv,
   xgb-final, gam-setup, gam-screen, gam-tune, gam-final, logistic, nn-data, nn-model, helpers. Do not rename them.
+- If the slides don't work DSCI group 7 slides is out backup.
