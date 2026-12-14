@@ -62,8 +62,6 @@ This generates:
 - `DSCI_Final_Paper.pdf`
 - `DSCI_Final_Slides_ioslides.html`
 
-
-
 ---
 
 # Rendering Backup Slides
@@ -82,25 +80,8 @@ install.packages("xaringan")
 
 ---
 
-# Data
 
-No data snapshot is stored in the repository.
-
-Each knit downloads fresh play-by-play data directly from cfbfastR:
-
-```r
-cfbfastR::load_cfb_pbp(2023:2025)
-```
-
-As a result:
-
-- Internet access is required.
-- Results may change slightly if upstream data are updated.
-
----
-
-
-# Project Notes
+# Notes
 
 The following files were individual team-member development environments:
 
