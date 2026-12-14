@@ -338,7 +338,7 @@ gam_all_spline_comparison <- bind_rows(
 ```
 
 
-```{r prepare-logistic-data}
+```{r prepare-logistic-data, include=FALSE}
 # Data for logistic regression
 logistic_data <- wp1_data %>%
   select(
